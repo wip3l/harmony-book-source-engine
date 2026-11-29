@@ -1478,10 +1478,18 @@ blockquote { background: #f3f3f3; }
 | `filter` | 为 `true` 且有 `options` 时，显示在发现页顶部作为筛选项，切换后立即生效 |
 | `optionsScript` | `js` 里的函数名，打开书源设置页时运行它取选项列表，见下 |
 | `when` | 显示条件，`=` 开头的表达式，只能读 `vars`。为假时这一项不出现在筛选栏和设置页，见[发现页的筛选](#发现-explore)里的“联动的筛选项” |
+| `secret` | 为 `true` 时是密钥变量，用于 API key 这类不该随书源分享的值，见下 |
 
 - 所有变量都能在「书源设置」里修改：有 `options` 的是下拉，其余是输入框。
 - 变量的值按书源保存，都是文本。同一地址的书源在原生与兼容格式之间替换时，旧的变量和登录状态不会沿用。
 - 已保存的值不在 `options` 里时回退到默认值；写了 `optionsScript` 的变量除外，见下条。
+- 写了 `secret: true` 的变量是密钥变量，适合只靠一个固定 API key 取内容、没有登录流程的接口。设置页按密码输入；值和登录凭据存在一起，不随书源导出，也不进入备份和云同步，退出登录不会清掉它。规则里照常用 `vars.名称` 读取，脚本 `vars.set` 写入这一项时同样存成密钥。密钥变量不能带 `options`、`filter`、`optionsScript` 或 `default`（默认值写在书源里，会随书源导出）。普通变量后来改成密钥变量时，已填的值继续可用，下次在设置页保存时转为密钥保存。
+
+  ```json
+  "vars": [{ "key": "apiKey", "label": "API Key", "secret": true }],
+  "headers": { "Authorization": "Bearer {{vars.apiKey}}" }
+  ```
+
 - 写了 `optionsScript: "函数名"` 的变量，打开书源设置页时会运行 `js` 里的这个函数取选项列表（例如测速后列出可用线路），函数返回字符串数组；失败或返回空列表时仍用 `options`，并在变量下面显示原因。函数的 `ctx.key` 是变量名，可以使用脚本阶段的全部接口。成功加载后，如果原来的值不在新列表里，设置页会选中第一项并标记待保存。脚本给出的值（例如测速得到的新线路）选中保存后，规则里的 `vars.名称` 就是这个值，不要求出现在静态 `options` 里。筛选栏不运行 `optionsScript`，只列静态 `options`；当前值不在其中时补在末尾并高亮。
 
 ### 听书音色 `voices`
@@ -2284,7 +2292,7 @@ function verifyAndCheck(ctx) {
 | `content.links[]` | `label`\*、`url` 或 `request`\*、`when`、`message` |
 | `content.comments` | `when`、`stats`、`counts`、`paragraphUrl`、`chapterUrl`、`page`、`chapterPage`（四种入口至少一个）、`hot`、`chapterHot`、`max` |
 | `content.comments.page/chapterPage` | `html`（必填）、`data`、`title`、`fetch`（`height` 已停用）；仅支持内联评论页的宿主可用 |
-| `vars[]` | `key`\*、`label`、`options`、`default`、`filter`、`optionsScript`、`when` |
+| `vars[]` | `key`\*、`label`、`options`、`default`、`filter`、`optionsScript`、`when`、`secret` |
 | `voices[]` | `id`\*、`name`\* |
 | `cache.名称` | 请求字段（`url`\*）、`value`\*、`ttl`、`when` |
 | `login` | `url`、`cookies`、`check`、`form`、`submit`、`script`、`sendCode`（`url`、`submit`、`script` 至少一个） |

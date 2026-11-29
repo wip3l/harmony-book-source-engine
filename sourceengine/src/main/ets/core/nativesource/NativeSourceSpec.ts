@@ -27,6 +27,11 @@ export interface NativeVarSpec {
    * 已保存的值保留、规则里照常能读。用来做联动：例如“源站”按“模式”拆成几项，只显示当前模式的那一项。
    */
   when?: string;
+  /**
+   * 密钥变量（API key 这类）：设置页按密码输入，值和登录凭据存在一起，不随书源导出，也不进备份和云同步。
+   * 规则里照常用 vars.名称 读取。不能带 options、filter、optionsScript 或 default（default 会随书源导出）。
+   */
+  secret?: boolean;
 }
 
 /** 听书音色：id 是传给接口的值，name 是显示名。 */
@@ -563,6 +568,13 @@ export class NativeSourceSpec {
       }
       if (item.default !== undefined && typeof item.default !== 'string' &&
         (typeof item.default !== 'number' || !Number.isFinite(item.default))) errors.push(`vars.${item.key}.default 必须是字符串或有限数字`);
+      if (item.secret !== undefined && typeof item.secret !== 'boolean') errors.push(`vars.${item.key}.secret 必须是 true 或 false`);
+      if (item.secret === true) {
+        if (item.options !== undefined || item.filter !== undefined || item.optionsScript !== undefined) {
+          errors.push(`vars.${item.key} 是密钥变量（secret），不能带 options、filter 或 optionsScript`);
+        }
+        if (item.default !== undefined) errors.push(`vars.${item.key} 是密钥变量（secret），不能写 default：默认值会随书源导出`);
+      }
       if (item.when !== undefined) {
         // 显示条件在筛选栏里同步求值，只认表达式，不能是选择器或模板。
         if (typeof item.when !== 'string' || item.when.trim().charAt(0) !== '=') {
