@@ -15,6 +15,7 @@ const MODULES = [
   'core/nativesource/SourceDefinitionCache.ts',
   'core/nativesource/SourceCoverUrl.ts',
   'core/rule/JsonPathEvaluator.ts',
+  'core/rule/PageCandidateUrl.ts',
   'core/concurrency/CooperativeScheduler.ts',
   'core/nativesource/NativeExpr.ts',
   'core/nativesource/NativeJsPrelude.ts',

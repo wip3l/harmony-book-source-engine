@@ -10,6 +10,7 @@ import { HttpRetryPolicy } from '../http/HttpRetryPolicy';
 import type { HttpRetrySpec } from '../http/HttpRetryPolicy';
 import { NativeExpr, NativeExprError, NativeScope } from './NativeExpr';
 import { SourceCoverUrl } from './SourceCoverUrl';
+import { PageCandidateUrl } from '../rule/PageCandidateUrl';
 import { NativePureRule } from './NativePureRule';
 import { NativeJsPrelude } from './NativeJsPrelude';
 import { NativeCommentPage } from './NativeCommentPage';
@@ -2112,6 +2113,12 @@ export class NativeSourceRunner {
     } catch (error) {
       throw this.fieldError(urlField, spec.url, error);
     }
+    // 搜索、发现地址兼容阅读的页码候选写法 <,index_{{page}}.html>：第 N 页取第 N 项，超出取最后一项。
+    // 要在解析成绝对地址之前换掉，否则尖括号会被当成路径的一部分。
+    const stageName = scope.has(STAGE_SCOPE_KEY) ? NativeExpr.toText(scope.get(STAGE_SCOPE_KEY)) : '';
+    if (primary && (stageName === 'search' || stageName === 'explore')) {
+      rawUrl = PageCandidateUrl.apply(rawUrl, Number(scope.get('page')) || 1);
+    }
     const url = NativeExpr.resolveUrl(rawUrl.trim(), this.definition.url);
     const headers: Record<string, string> = {};
     for (const name of Object.keys(spec.headers || {})) {
@@ -2128,7 +2135,7 @@ export class NativeSourceRunner {
     const method = (rendered || (body ? 'POST' : 'GET')).toUpperCase();
     if (!/^[A-Z]+$/.test(method)) throw new NativeSourceError(`请求方法无效：${rendered}`);
     const web = spec.webView && typeof spec.webView === 'object' ? spec.webView : null;
-    const stageRate = this.stageRate(scope.has(STAGE_SCOPE_KEY) ? NativeExpr.toText(scope.get(STAGE_SCOPE_KEY)) : '');
+    const stageRate = this.stageRate(stageName);
     const request: NativeRequest = {
       url: url, method: method, headers: await this.requestHeaders(headers, scope, lenientSourceHeaders), body: body,
       webView: spec.webView === true || !!web,

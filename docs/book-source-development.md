@@ -138,6 +138,7 @@
 
 - `sourceFormat` 和 `version` 固定这样写；`url` 是书源的唯一标识，同一地址再次导入会覆盖原书源。
 - `search.url` 是模板：`{{ }}` 里是表达式，`key` 是用户输入的关键词，`page` 是页码。
+- 搜索和发现地址也认页码候选写法 `<第1页,第2页,...>`：第 N 页取第 N 项，超出后一直取最后一项。例如 `/list/<,index_{{page}}.html>` 第 1 页请求 `/list/`，第 2 页起请求 `/list/index_2.html`、`/list/index_3.html`……候选里含括号或引号的尖括号段不当作候选，原样保留。
 - `search.list` 从响应里选出“每本书”，`fields` 在每本书上取字段。`name` 和 `bookUrl` 必填。
 - `detail` 没写 `url`，默认请求书籍的 `bookUrl`；`tocUrl` 记下目录地址，目录阶段默认请求它。
 - `toc.fields` 必须有 `title` 和 `url`；`content.text` 取正文。
@@ -2315,6 +2316,7 @@ function verifyAndCheck(ctx) {
 | `searchUrl` 里的 `{{key}}`、`{{page}}` | `search.url` 里的 `{{urlencode(key)}}`、`{{page}}`；`key` 是未编码的原文 |
 | URL 后的 `,{"method":"POST","body":…}` | 阶段的 `method`、`body`、`headers`、`charset`、`retry`、`webView` |
 | `ruleSearch.bookList` 等 | `search.list`、`search.fields.name` 等 |
+| 地址里的页码候选 `<,index_{{page}}.html>` | 原样照搬，搜索和发现地址都支持 |
 | `exploreUrl` 的 `名称::地址` | `explore.menus`；需要计算时用 `dynamicMenus.script` 返回同样的文本 |
 | `ruleBookInfo.init`、`ruleToc.preUpdateJs` 一类预处理 | 阶段的 `let` |
 | `ruleToc.nextTocUrl`、`ruleContent.nextContentUrl` | `toc.nextUrl`、`content.nextUrl` |
