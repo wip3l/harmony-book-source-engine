@@ -514,7 +514,7 @@ try {
     { server: 'https://api.example.com' }).toc({ ...book, tocUrl: '' });
   equal(batchedChapters.length, 10, '调大并发后章节不变');
   equal(peak, 8, 'toc.batch 决定每批并发页数');
-  for (const bad of [0, 17, 2.5, '8']) invalid((s) => { s.toc.batch = bad; }, `toc.batch 非法值 ${JSON.stringify(bad)}`);
+  for (const bad of [0, 33, 2.5, '8']) invalid((s) => { s.toc.batch = bad; }, `toc.batch 非法值 ${JSON.stringify(bad)}`);
 
   // 目录与详情是同一个请求：目录第一页复用详情页响应，只复用一次；请求有任何不同都照常请求。
   const samePage = JSON.parse(JSON.stringify(sample));

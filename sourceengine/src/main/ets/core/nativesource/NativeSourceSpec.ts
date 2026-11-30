@@ -190,7 +190,7 @@ export interface NativeDetailSpec extends NativeStageSpec {
 export interface NativeTocSpec extends NativeStageSpec {
   nextUrl?: string;
   reverse?: boolean;
-  /** nextUrl 列出剩余全部目录页时，每批并发请求的页数，1 到 16，默认 4。 */
+  /** nextUrl 列出剩余全部目录页时，同时在途的请求数，1 到 32，默认 4。 */
   batch?: number;
 }
 
@@ -318,7 +318,7 @@ export interface NativeContentSpec extends NativeStageSpec {
   playlist?: NativeVideoPlaylistSpec;
   /** 正文分页地址：一个地址是下一页，列表或多行文本是本章剩余全部分页。 */
   nextUrl?: string;
-  /** nextUrl 列出剩余全部分页时，每批并发请求的页数，1 到 16，默认 4。 */
+  /** nextUrl 列出剩余全部分页时，同时在途的请求数，1 到 32，默认 4。 */
   batch?: number;
   imageDecode?: NativeImageDecodeSpec;
   replace?: NativeReplaceSpec[];
@@ -985,8 +985,8 @@ export class NativeSourceSpec {
   }
 
   private static checkBatch(batch: number | undefined, path: string, errors: string[]): void {
-    if (batch !== undefined && !(typeof batch === 'number' && Number.isInteger(batch) && batch >= 1 && batch <= 16)) {
-      errors.push(`${path} 必须是 1 到 16 的整数`);
+    if (batch !== undefined && !(typeof batch === 'number' && Number.isInteger(batch) && batch >= 1 && batch <= 32)) {
+      errors.push(`${path} 必须是 1 到 32 的整数`);
     }
   }
 

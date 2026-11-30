@@ -315,6 +315,13 @@ interface StagePage {
   baseUrl: string;
 }
 
+/** 列表分页里一页的取页结果；失败时记下错误与时间，轮到这一页时再补抓。 */
+interface ListedFetch {
+  page: StagePage | null;
+  error: Object | null;
+  failedAt: number;
+}
+
 interface InlineParagraph {
   index: number;
   count: number;
@@ -363,9 +370,11 @@ const MENU_ITEM = 'native:item:';
 const RATE_STAGES = ['search', 'explore', 'detail', 'toc', 'content'];
 const STAGE_SCOPE_KEY = '__stage';
 const MAX_TOC_PAGES = 1000;
-/** 目录或正文的 nextUrl 一次给出多个地址时，剩余分页每批并发请求的页数；书源可用 batch 改为 1～16。 */
+/** 目录或正文的 nextUrl 一次给出多个地址时，剩余分页同时在途的请求数；书源可用 batch 改为 1～32。 */
 const DEFAULT_PAGE_BATCH = 4;
-const MAX_PAGE_BATCH = 16;
+const MAX_PAGE_BATCH = 32;
+/** 列表分页里失败的页，轮到它时离失败至少隔这么久再补抓一次，避开刚触发的限流窗口。 */
+const LISTED_PAGE_RETRY_PAUSE_MS = 2000;
 /** 记下的详情页只在这段时间内、只复用一次；打开书、换源都是取完详情立即取目录。 */
 const KEPT_PAGE_TTL_MS = 60 * 1000;
 const MAX_KEPT_PAGES = 4;
@@ -873,8 +882,13 @@ export class NativeSourceRunner {
     let nextUrl = '';
     for (let page = 1; page <= MAX_TOC_PAGES; page++) {
       if (this.cancelled()) return [];
-      const loaded = await this.loadStage(page === 1 ? stage : nextStage, await pageScope(page, nextUrl),
-        defaultUrl, '目录', page === 1 ? 'take' : '');
+      let loaded: StagePage;
+      try {
+        loaded = await this.loadStage(page === 1 ? stage : nextStage, await pageScope(page, nextUrl),
+          defaultUrl, '目录', page === 1 ? 'take' : '');
+      } catch (e) {
+        throw page === 1 ? e : NativeSourceRunner.atPage(e, '目录', page);
+      }
       visited.add(loaded.baseUrl);
       const full = await this.appendTocPage(stage, loaded, chapters, limit, pacer);
       if (this.cancelled()) return [];
@@ -894,23 +908,17 @@ export class NativeSourceRunner {
         visited.add(nextUrl);
         continue;
       }
-      // 一次给出多个地址表示“剩余全部目录页”：按列出顺序分批并发请求，不再跟随这些页自己的 nextUrl。
-      const listed = pending.slice(0, MAX_TOC_PAGES - page);
-      const batchSize = this.batchSize(stage.batch);
-      for (let offset = 0; offset < listed.length; offset += batchSize) {
-        if (this.cancelled()) return [];
-        const batch = listed.slice(offset, offset + batchSize);
-        const pages = await Promise.all((await Promise.all(batch.map(async (url: string, index: number): Promise<StagePage> =>
-          (await this.loadStage(nextStage, await pageScope(page + offset + index + 1, url), defaultUrl, '目录'))))));
-        for (const listedPage of pages) {
-          const listedFull = await this.appendTocPage(stage, listedPage, chapters, limit, pacer);
-          if (this.cancelled()) return [];
-          if (listedFull) {
-            if (requireComplete) throw new Error('目录超过章节数量限制，已保留原书源');
-            return stage.reverse === true ? chapters.reverse() : chapters;
-          }
-        }
-      }
+      // 一次给出多个地址表示“剩余全部目录页”：按列出顺序并发请求，不再跟随这些页自己的 nextUrl。
+      let listedFull = false;
+      await this.fetchListedPages(pending.slice(0, MAX_TOC_PAGES - page), this.batchSize(stage.batch), page + 1, '目录',
+        async (url: string, pageNo: number): Promise<StagePage> =>
+          (await this.loadStage(nextStage, await pageScope(pageNo, url), defaultUrl, '目录')),
+        async (listedPage: StagePage): Promise<boolean> => {
+          listedFull = (await this.appendTocPage(stage, listedPage, chapters, limit, pacer));
+          return listedFull || this.cancelled();
+        });
+      if (this.cancelled()) return [];
+      if (listedFull && requireComplete) throw new Error('目录超过章节数量限制，已保留原书源');
       break;
     }
     return stage.reverse === true ? chapters.reverse() : chapters;
@@ -965,9 +973,111 @@ export class NativeSourceRunner {
     return urls;
   }
 
-  /** 分页列表每批并发请求的页数：书源的 batch，没写或不合法时用默认值。 */
+  /** 分页列表同时在途的请求数：书源的 batch，没写或不合法时用默认值。 */
   private batchSize(batch: number | undefined): number {
     return Math.max(1, Math.min(Math.floor(Number(batch)) || DEFAULT_PAGE_BATCH, MAX_PAGE_BATCH));
+  }
+
+  /**
+   * 取 nextUrl 列出的剩余分页。最多 size 页同时在途，一页回来就补发下一页，不等整批里最慢的那页；
+   * 按列出顺序逐页交给 consume 解析，解析与后面的请求重叠。已到未解析的页最多领先 2×size 页，内存与分批时相当。
+   * 某页失败不连累其他页：轮到它时离失败隔开一小段再单独补抓一次，仍失败才报错，错误里带页码。
+   * consume 返回 true 表示到此为止。返回交给 consume 的页数。
+   */
+  private async fetchListedPages(urls: string[], size: number, firstPage: number, label: string,
+    load: (url: string, page: number) => Promise<StagePage>,
+    consume: (page: StagePage) => Promise<boolean>): Promise<number> {
+    const results: Promise<ListedFetch>[] = [];
+    const settle: ((value: ListedFetch) => void)[] = [];
+    for (let i = 0; i < urls.length; i++) {
+      results.push(new Promise<ListedFetch>((resolve: (value: ListedFetch) => void): void => {
+        settle.push(resolve);
+      }));
+    }
+    let next = 0;
+    let consumed = 0;
+    let stopped = false;
+    let waiting: (() => void)[] = [];
+    const wake = (): void => {
+      const list = waiting;
+      waiting = [];
+      list.forEach((resolve: () => void): void => resolve());
+    };
+    const lookahead = size * 2;
+    const worker = async (): Promise<void> => {
+      while (!stopped && next < urls.length) {
+        if (this.cancelled()) {
+          // 取消后不再发新请求；没发出的页直接了结，免得解析那边等一个永远不来的结果。
+          while (next < urls.length) settle[next++]({ page: null, error: null, failedAt: 0 });
+          return;
+        }
+        if (next >= consumed + lookahead) {
+          await new Promise<void>((resolve: () => void): void => {
+            waiting.push(resolve);
+          });
+          continue;
+        }
+        const index = next++;
+        try {
+          settle[index]({ page: (await load(urls[index], firstPage + index)), error: null, failedAt: 0 });
+        } catch (e) {
+          settle[index]({ page: null, error: e as Object, failedAt: Date.now() });
+        }
+      }
+    };
+    // 停下时不等仍在途的请求：它们的结果只是没人取，不会抛出。
+    for (let i = 0; i < Math.min(size, urls.length); i++) {
+      worker();
+    }
+    try {
+      while (consumed < urls.length) {
+        const result = await results[consumed];
+        if (this.cancelled()) break;
+        let page = result.page;
+        if (!page) {
+          const pageNo = firstPage + consumed;
+          const message = result.error instanceof Error ? result.error.message : String(result.error);
+          if (this.host.trace) {
+            this.host.trace({
+              field: `${STAGE_NAMES[label] || label}.nextUrl`, rule: urls[consumed], type: 'error', count: 0,
+              preview: '', error: `第 ${pageNo} 页：${message}，稍后补抓一次`
+            });
+          }
+          const pause = result.failedAt + LISTED_PAGE_RETRY_PAUSE_MS - Date.now();
+          if (pause > 0) {
+            await new Promise<void>((resolve: () => void): void => {
+              setTimeout(resolve, pause);
+            });
+          }
+          if (this.cancelled()) break;
+          try {
+            page = await load(urls[consumed], pageNo);
+          } catch (e) {
+            throw NativeSourceRunner.atPage(e, label, pageNo);
+          }
+        }
+        consumed++;
+        wake();
+        if (await consume(page)) break;
+      }
+    } finally {
+      stopped = true;
+      wake();
+    }
+    return consumed;
+  }
+
+  /**
+   * 给分页请求的错误补上页码：“目录请求失败（HTTP 429）”→“目录第 12 页请求失败（HTTP 429）”。
+   * 地址不进错误文字（可能带令牌），调试记录里有。沿用原错误对象，调用方按类型识别的错误不受影响。
+   */
+  private static atPage(error: Object, label: string, page: number): Error {
+    const message = error instanceof Error ? error.message : String(error);
+    const text = message.startsWith(label) ?
+      `${label}第 ${page} 页${message.substring(label.length)}` : `${label}第 ${page} 页：${message}`;
+    if (!(error instanceof Error)) return new NativeSourceError(text);
+    error.message = text;
+    return error;
   }
 
   /**
@@ -1095,30 +1205,29 @@ export class NativeSourceRunner {
       if (pending.length === 1) {
         visited.add(pending[0]);
         page++;
-        loaded = await this.loadStage(nextStage, await pageScope(page, pending[0]), chapter.url, '正文');
+        try {
+          loaded = await this.loadStage(nextStage, await pageScope(page, pending[0]), chapter.url, '正文');
+        } catch (e) {
+          throw NativeSourceRunner.atPage(e, '正文', page);
+        }
         visited.add(loaded.baseUrl);
         await this.runExtraFetches(stage.fetch, loaded);
         size += (await this.appendContentPage(stage, kind, loaded, parts, imageUrls));
         continue;
       }
-      // 一次给出多个地址表示“本章剩余全部分页”：按列出顺序分批并发请求，不再跟随这些页自己的 nextUrl。
+      // 一次给出多个地址表示“本章剩余全部分页”：按列出顺序并发请求，不再跟随这些页自己的 nextUrl。
       const listed = pending.slice(0, MAX_CONTENT_PAGES - page);
       skipped = pending.length - listed.length;
-      const batchSize = this.batchSize(stage.batch);
-      for (let offset = 0; offset < listed.length; offset += batchSize) {
-        if (this.cancelled()) return empty(firstBase);
-        if (size >= MAX_CONTENT_CHARS) {
-          skipped += listed.length - offset;
-          break;
-        }
-        const batch = listed.slice(offset, offset + batchSize);
-        const pages = await Promise.all((await Promise.all(batch.map(async (url: string, index: number): Promise<StagePage> =>
-          (await this.loadStage(nextStage, await pageScope(page + offset + index + 1, url), chapter.url, '正文'))))));
-        for (const listedPage of pages) {
+      const taken = await this.fetchListedPages(listed, this.batchSize(stage.batch), page + 1, '正文',
+        async (url: string, pageNo: number): Promise<StagePage> =>
+          (await this.loadStage(nextStage, await pageScope(pageNo, url), chapter.url, '正文')),
+        async (listedPage: StagePage): Promise<boolean> => {
           await this.runExtraFetches(stage.fetch, listedPage);
           size += (await this.appendContentPage(stage, kind, listedPage, parts, imageUrls));
-        }
-      }
+          return size >= MAX_CONTENT_CHARS || this.cancelled();
+        });
+      if (this.cancelled()) return empty(firstBase);
+      skipped += listed.length - taken;
       break;
     }
     if (skipped > 0 && this.host.trace) {
