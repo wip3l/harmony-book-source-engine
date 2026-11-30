@@ -66,7 +66,9 @@ try {
     equal(host.requests.length, 41, '每页只请求一次');
     equal(peak, 4, '同时在途不超过 batch');
     // 分批时 40 页 = 10 批 × 60 ms ≈ 600 ms；窗口下 10 个慢页摊在 4 个位置上，约 200 ms。
-    equal(elapsed < 400, true, `慢页不拖住其余页（实际 ${elapsed} ms）`);
+    // Windows 上定时器粒度约 15 ms，sleep(5) 实际要 15 ms，窗口下也要 400 多毫秒；分批时 10 批各等一页慢页，约 620 ms 以上，
+    // 500 ms 仍能把两种调度分开。
+    equal(elapsed < 500, true, `慢页不拖住其余页（实际 ${elapsed} ms）`);
   }
 
   // ---------- 已到未解析的页最多领先 2×batch ----------
