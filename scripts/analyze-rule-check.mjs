@@ -245,6 +245,117 @@ try {
     throw new Error(`不闭合的大目录切元素太慢：${openList.ms.toFixed(0)} ms（闭合 ${closedList.ms.toFixed(0)} ms）`);
   }
 
+  // 同一页面多次整页查询时改查开始标签表（PageTagIndex），结果必须与每次重新扫描相同。
+  // 1) 基准用例：同一个解析器依次跑全部规则（建表门槛调到 0），与上面每条新建解析器的结果逐条比较。
+  const defaultMinLength = AnalyzeRule.rootIndexMinLength;
+  AnalyzeRule.rootIndexMinLength = 0;
+  try {
+    for (const [name, html] of Object.entries(PAGES)) {
+      const shared = {
+        string: new AnalyzeRule(html, BASE_URL), url: new AnalyzeRule(html, BASE_URL),
+        list: new AnalyzeRule(html, BASE_URL), elements: new AnalyzeRule(html, BASE_URL),
+      };
+      for (const rule of RULES) {
+        const key = `${name} :: ${rule}`;
+        const safe = (fn) => {
+          try {
+            return fn();
+          } catch (error) {
+            return `ERROR: ${error instanceof Error ? error.message : String(error)}`;
+          }
+        };
+        const actual = {
+          string: safe(() => shared.string.getString(rule)),
+          url: safe(() => shared.url.getString(rule, true)),
+          list: safe(() => shared.list.getStringList(rule)),
+          elements: safe(() => shared.elements.execute(rule, RuleExecutionTarget.ELEMENTS).map((value) => value.asString())),
+        };
+        assertions++;
+        if (JSON.stringify(actual) !== JSON.stringify(first[key])) {
+          throw new Error(`共用开始标签表后结果不同：${key}\n  scan:  ${JSON.stringify(first[key])}\n  index: ${JSON.stringify(actual)}`);
+        }
+      }
+    }
+
+    // 2) 随机页面：属性值里夹“<标签”、大小写混用、不闭合、自闭合、注释、同名嵌套。
+    let seed = 20261208;
+    const rand = (n) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const tags = ['div', 'DIV', 'p', 'span', 'a', 'A', 'li', 'dd', 'section', 'img', 'br'];
+    const classes = ['book', 'name', 'info', 'book-name', 'x', 'Name'];
+    const piece = (depth) => {
+      const tag = tags[rand(tags.length)];
+      const attrs = [];
+      if (rand(2)) attrs.push(`class="${classes[rand(classes.length)]}${rand(3) ? '' : ' ' + classes[rand(classes.length)]}"`);
+      if (rand(4) === 0) attrs.push(`id="${classes[rand(classes.length)]}"`);
+      if (rand(5) === 0) attrs.push(`title="<${tags[rand(tags.length)]} class='name'>"`);
+      if (rand(6) === 0) attrs.push(`href='/b/${rand(99)}.html'`);
+      const open = `<${tag}${attrs.length ? ' ' + attrs.join(' ') : ''}${rand(9) === 0 ? ' /' : ''}>`;
+      if (tag === 'img' || tag === 'br') return open;
+      let inner = rand(3) ? `文字${rand(50)}` : '';
+      if (depth < 4) for (let i = rand(4); i > 0; i--) inner += piece(depth + 1);
+      if (rand(10) === 0) inner += '<!-- <div class="name">注释</div> -->';
+      return `${open}${inner}${rand(8) === 0 ? '' : `</${tag}>`}`;
+    };
+    const fuzzRules = ['.name@text', 'div.name@html', 'class.book-name@text', '#info@text', 'div@text', 'a@href',
+      'li.x@text', 'dd, span.book@text', '.book .name@text', 'id.name@tag.a@href', 'tag.div.1@text', 'section.info@html',
+      'text.文字1@html', '.Name@text', 'p.book.name@text', 'span[title]@title', 'div:not(.x)@text', 'tag.a.-1@href'];
+    for (let round = 0; round < 60; round++) {
+      let html = '<html><body>';
+      for (let i = 0; i < 25; i++) html += piece(0);
+      html += '</body></html>';
+      const shared = new AnalyzeRule(html, BASE_URL);
+      for (const rule of fuzzRules) {
+        const expected = JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule));
+        const actual = JSON.stringify(shared.getStringList(rule));
+        assertions++;
+        if (expected !== actual) {
+          throw new Error(`随机页面共用开始标签表后结果不同（第 ${round} 轮）：${rule}\n  scan:  ${expected}\n  index: ${actual}`);
+        }
+      }
+    }
+  } finally {
+    AnalyzeRule.rootIndexMinLength = defaultMinLength;
+  }
+
+  // 3) 大详情页（约 2 MB）一次取十个字段：取值相同，共用开始标签表不能比逐字段扫描慢。
+  // V8 的正则很快，两者只差一两倍；方舟上逐次执行正则的开销大得多，差距要真机看。
+  const filler = Array.from({ length: 6000 }, (_, i) =>
+    `<div class="item i${i}"><a href="/x/${i}.html" title="推荐${i}"><img src="/c/${i}.jpg" alt="x"></a>` +
+    `<span class="t">推荐书名${i}，这里是一段比较长的介绍文字</span><p class="d">作者${i} · 都市 · 连载</p></div>\n`).join('');
+  const detail = `<html><head><title>某书</title><meta property="og:novel:author" content="甲"></head><body>${filler}` +
+    `<div id="info" class="book-info"><h1>某书</h1><p class="author">作者：<a href="/a/1">甲</a></p>` +
+    `<p class="intro">简介</p><img class="cover" src="/cover.jpg"><span class="kind">玄幻</span>` +
+    `<span class="status">连载</span><a class="last" href="/b/9.html">第九章</a><a class="toc" href="/toc">目录</a></div>` +
+    `${filler}</body></html>`;
+  const detailRules = ['#info h1@text', '.author a@text', 'img.cover@src', '.intro@text', 'class.kind@text',
+    'class.status@text', 'a.last@text', 'meta[property=og:novel:author]@content', 'class.book-info@tag.a.0@href', 'a.toc@href'];
+  const timeDetail = (minLength) => {
+    AnalyzeRule.rootIndexMinLength = minLength;
+    try {
+      const analyzer = new AnalyzeRule(detail, BASE_URL);
+      const startedAt = performance.now();
+      const values = detailRules.map((rule) => analyzer.getString(rule));
+      return { values, ms: performance.now() - startedAt };
+    } finally {
+      AnalyzeRule.rootIndexMinLength = defaultMinLength;
+    }
+  };
+  const scanned = timeDetail(Number.MAX_SAFE_INTEGER);
+  const indexed = timeDetail(defaultMinLength);
+  assertions++;
+  if (JSON.stringify(scanned.values) !== JSON.stringify(indexed.values) || !indexed.values[0] || !indexed.values[9]) {
+    throw new Error(`大详情页取值不对：\n  scan:  ${JSON.stringify(scanned.values)}\n  index: ${JSON.stringify(indexed.values)}`);
+  }
+  assertions++;
+  if (indexed.ms > scanned.ms * 1.2 + 5) {
+    throw new Error(`大详情页共用开始标签表反而变慢：${indexed.ms.toFixed(0)} ms（逐字段扫描 ${scanned.ms.toFixed(0)} ms）`);
+  }
+  const detailTiming = `${(detail.length / 1048576).toFixed(1)} MB 详情页十个字段：逐字段扫描 ${scanned.ms.toFixed(0)} ms，` +
+    `共用开始标签表 ${indexed.ms.toFixed(0)} ms`;
+
   // HTML 目录取字段耗时（参考值，不做断言）。
   const timings = [];
   for (const count of [1000, 8000]) {
@@ -264,7 +375,7 @@ try {
     timings.push(`${count} 章：列表 ${(listedAt - startedAt).toFixed(0)} ms，字段 ${(doneAt - listedAt).toFixed(0)} ms`);
   }
   console.log(`AnalyzeRule check passed: ${assertions} assertions (${mods.stagedFiles} files staged). ` +
-    `HTML 目录参考耗时：${timings.join('；')}`);
+    `HTML 目录参考耗时：${timings.join('；')}；${detailTiming}`);
 } finally {
   mods.cleanup();
 }

@@ -117,6 +117,129 @@ class ElementSpanIndex {
   }
 }
 
+/** 整页里的一个开始标签，与 `<(tag)(\s[^>]*)?>` 的一处匹配相同。 */
+interface StartTagEntry {
+  index: number;
+  startTag: string;
+  tag: string;
+  attrText: string;
+}
+
+/**
+ * 同一页面上多次查询选择器时共用的开始标签表。规则解析器没有 DOM，每条选择器都要用正则把整页开始标签扫一遍；
+ * 详情页一次取十来个字段，一两兆的页面每个字段在主线程上要两三百毫秒。整页查询从第二次起改查这张表。
+ *
+ * 结果与逐次扫描相同：
+ * - 不限标签名时，表里就是 `<([a-zA-Z][a-zA-Z0-9_-]*)(\s[^>]*)?>`（gi）从头扫出的全部匹配。
+ * - 限定标签名 T 时，原来的 `<(T)(\s[^>]*)?>` 还会命中夹在别的开始标签属性值里的“<T …”（如 title="<div …"），
+ *   这类位置另记为内层候选；再按“不与上一处匹配重叠”依次取，与正则全局扫描的取法一致。
+ */
+class PageTagIndex {
+  readonly spans: ElementSpanIndex;
+  private readonly html: string;
+  private outer: StartTagEntry[] | null = null;
+  private merged: StartTagEntry[] | null = null;
+  private readonly byTag: Map<string, StartTagEntry[]> = new Map<string, StartTagEntry[]>();
+
+  constructor(html: string) {
+    this.html = html;
+    this.spans = new ElementSpanIndex(html);
+  }
+
+  all(): StartTagEntry[] {
+    if (this.outer === null) this.build();
+    return this.outer as StartTagEntry[];
+  }
+
+  /** 标签名含其他字符时返回 null，调用方照旧用正则扫。 */
+  forTag(tag: string): StartTagEntry[] | null {
+    if (!/^[a-zA-Z0-9_-]+$/.test(tag)) return null;
+    const lower = tag.toLowerCase();
+    const hit = this.byTag.get(lower);
+    if (hit !== undefined) return hit;
+    if (this.merged === null) this.build();
+    const picked: StartTagEntry[] = [];
+    let lastEnd = 0;
+    for (const entry of this.merged as StartTagEntry[]) {
+      if (entry.index < lastEnd || entry.tag.toLowerCase() !== lower) continue;
+      picked.push(entry);
+      lastEnd = entry.index + entry.startTag.length;
+    }
+    this.byTag.set(lower, picked);
+    return picked;
+  }
+
+  /**
+   * 不用正则，逐个“<”手工比对：方舟上正则逐次执行的开销远大于 indexOf。判定与
+   * `<([a-zA-Z][a-zA-Z0-9_-]*)(\s[^>]*)?>` 完全相同：标签名取到最长，后面必须紧跟 JS 空白或“>”，属性部分止于第一个“>”。
+   */
+  private build(): void {
+    const html = this.html;
+    const outer: StartTagEntry[] = [];
+    const merged: StartTagEntry[] = [];
+    let from = 0;
+    while (from < html.length) {
+      const lt = html.indexOf('<', from);
+      if (lt < 0) break;
+      const entry = PageTagIndex.startTagAt(html, lt);
+      if (entry === null) {
+        from = lt + 1;
+        continue;
+      }
+      outer.push(entry);
+      merged.push(entry);
+      const end = lt + entry.startTag.length;
+      // 一处匹配里只有结尾一个“>”，夹在里面的“<标签”的匹配也止于这里。
+      let at = html.indexOf('<', lt + 1);
+      while (at >= 0 && at < end) {
+        const inner = PageTagIndex.startTagAt(html, at);
+        if (inner !== null) merged.push(inner);
+        at = html.indexOf('<', at + 1);
+      }
+      from = end;
+    }
+    this.outer = outer;
+    this.merged = merged;
+  }
+
+  /** html[lt] 是“<”时，按上面的规则判断这里是不是一个开始标签。 */
+  private static startTagAt(html: string, lt: number): StartTagEntry | null {
+    let pos = lt + 1;
+    if (pos >= html.length || !PageTagIndex.isLetter(html.charCodeAt(pos))) return null;
+    pos++;
+    while (pos < html.length && PageTagIndex.isTagChar(html.charCodeAt(pos))) pos++;
+    if (pos >= html.length) return null;
+    const next = html.charCodeAt(pos);
+    if (next === 62) {
+      return { index: lt, startTag: html.substring(lt, pos + 1), tag: html.substring(lt + 1, pos), attrText: '' };
+    }
+    if (!PageTagIndex.isJsWhitespace(next)) return null;
+    const gt = html.indexOf('>', pos);
+    if (gt < 0) return null;
+    return {
+      index: lt,
+      startTag: html.substring(lt, gt + 1),
+      tag: html.substring(lt + 1, pos),
+      attrText: html.substring(pos, gt)
+    };
+  }
+
+  private static isLetter(code: number): boolean {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+
+  private static isTagChar(code: number): boolean {
+    return PageTagIndex.isLetter(code) || (code >= 48 && code <= 57) || code === 95 || code === 45;
+  }
+
+  /** 与正则 \s 相同的字符集合。 */
+  private static isJsWhitespace(code: number): boolean {
+    if (code <= 32) return code === 32 || (code >= 9 && code <= 13);
+    return code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 ||
+      code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+  }
+}
+
 export class AnalyzeRule {
   // Abuse guards for a single rule evaluation. The former 5,000 / 20,000 ceilings silently cut
   // catalogs of long novels (8,000+ chapters) down to 5,001 entries.
@@ -147,6 +270,13 @@ export class AnalyzeRule {
   // 主线程上同步执行的截止时间，见 setDeadline；0 表示不限。
   private deadlineAt: number = 0;
   private deadlineHit: boolean = false;
+  /**
+   * 整页（content）上的选择器查询次数与开始标签表，见 PageTagIndex。只查一次的页面（搜索结果页的列表规则）
+   * 建表不划算，第二次整页查询才建；比这还小的内容不建表。测试可以调低。
+   */
+  static rootIndexMinLength: number = 4096;
+  private rootQueries: number = 0;
+  private rootTags: PageTagIndex | null = null;
 
   constructor(content: string = '', baseUrl: string = '', ctx?: RuleContext) {
     this.content = content;
@@ -175,7 +305,12 @@ export class AnalyzeRule {
     return this.deadlineHit;
   }
 
-  setContent(c: string): AnalyzeRule { this.content = c; return this; }
+  setContent(c: string): AnalyzeRule {
+    this.content = c;
+    this.rootQueries = 0;
+    this.rootTags = null;
+    return this;
+  }
   /** 原生书源的选择器调用：`##` 可以串联多对替换。 */
   enableChainedReplacements(): AnalyzeRule { this.chainReplacements = true; return this; }
   setBaseUrl(u: string): AnalyzeRule {
@@ -1654,19 +1789,27 @@ export class AnalyzeRule {
     const expected = this.normalizeVisibleText(parts[0].substring(5));
     if (!expected) return [];
     const matches: string[] = [];
-    const tagPattern = '[a-zA-Z][a-zA-Z0-9_-]*';
-    const re = new RegExp(`<(${tagPattern})(\\s[^>]*)?>`, 'gi');
-    const spans = new ElementSpanIndex(this.content);
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(this.content)) !== null) {
-      const element = spans.slice(match.index, match[0], match[1]);
-      const ownText = this.normalizeVisibleText(this.extractOwnText(element));
-      // Keep compatible with Legado's `text.xxx` selector, which delegates to
-      // Jsoup getElementsContainingOwnText(): match a substring of the
-      // element's own/direct text rather than requiring the whole text to be
-      // exactly equal. Descendant-only text remains excluded by extractOwnText.
-      if (ownText.includes(expected)) matches.push(element);
-      if (matches.length >= 100) break;
+    // Keep compatible with Legado's `text.xxx` selector, which delegates to
+    // Jsoup getElementsContainingOwnText(): match a substring of the
+    // element's own/direct text rather than requiring the whole text to be
+    // exactly equal. Descendant-only text remains excluded by extractOwnText.
+    const index = this.rootTagIndex(this.content);
+    if (index !== null) {
+      for (const entry of index.all()) {
+        const element = index.spans.slice(entry.index, entry.startTag, entry.tag);
+        if (this.normalizeVisibleText(this.extractOwnText(element)).includes(expected)) matches.push(element);
+        if (matches.length >= 100) break;
+      }
+    } else {
+      const tagPattern = '[a-zA-Z][a-zA-Z0-9_-]*';
+      const re = new RegExp(`<(${tagPattern})(\\s[^>]*)?>`, 'gi');
+      const spans = new ElementSpanIndex(this.content);
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(this.content)) !== null) {
+        const element = spans.slice(match.index, match[0], match[1]);
+        if (this.normalizeVisibleText(this.extractOwnText(element)).includes(expected)) matches.push(element);
+        if (matches.length >= 100) break;
+      }
     }
     if (parts.length === 1) return matches.map(item => this.stripHtml(item)).filter(value => value.length > 0);
     const extractor = parts[parts.length - 1];
@@ -1855,18 +1998,33 @@ export class AnalyzeRule {
     if (!parsed) return [];
     const tagPattern = parsed.tag ? this.escapeRegex(parsed.tag) : '[a-zA-Z][a-zA-Z0-9_-]*';
     try {
-      const re = new RegExp(`<(${tagPattern})(\\s[^>]*)?>`, 'gi');
       const res: string[] = [];
-      const spans = new ElementSpanIndex(html);
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(html)) !== null) {
-        const fullStartTag = m[0];
-        const attrText = m[2] || '';
-        if (!this.matchSelectorAttrs(attrText, parsed.id, parsed.classes, parsed.attrs)) continue;
-        if (this.matchExcludedAttrs(attrText, parsed.notAttrs)) continue;
-        if (!this.matchNthPseudo(html, m.index, m[1], parsed.nthChild, parsed.nthOfType)) continue;
-        res.push(spans.slice(m.index, fullStartTag, m[1]));
-        if (res.length > AnalyzeRule.MAX_LIST_RESULTS) break;
+      const index = this.rootTagIndex(html);
+      const entries = index === null ? null : parsed.tag ? index.forTag(parsed.tag) : index.all();
+      const spans = index !== null ? index.spans : new ElementSpanIndex(html);
+      if (entries !== null) {
+        for (const entry of entries) {
+          const attrText = entry.attrText;
+          if (!AnalyzeRule.attrsMayMatch(attrText, parsed)) continue;
+          if (!this.matchSelectorAttrs(attrText, parsed.id, parsed.classes, parsed.attrs)) continue;
+          if (this.matchExcludedAttrs(attrText, parsed.notAttrs)) continue;
+          if (!this.matchNthPseudo(html, entry.index, entry.tag, parsed.nthChild, parsed.nthOfType)) continue;
+          res.push(spans.slice(entry.index, entry.startTag, entry.tag));
+          if (res.length > AnalyzeRule.MAX_LIST_RESULTS) break;
+        }
+      } else {
+        const re = new RegExp(`<(${tagPattern})(\\s[^>]*)?>`, 'gi');
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(html)) !== null) {
+          const fullStartTag = m[0];
+          const attrText = m[2] || '';
+          if (!AnalyzeRule.attrsMayMatch(attrText, parsed)) continue;
+          if (!this.matchSelectorAttrs(attrText, parsed.id, parsed.classes, parsed.attrs)) continue;
+          if (this.matchExcludedAttrs(attrText, parsed.notAttrs)) continue;
+          if (!this.matchNthPseudo(html, m.index, m[1], parsed.nthChild, parsed.nthOfType)) continue;
+          res.push(spans.slice(m.index, fullStartTag, m[1]));
+          if (res.length > AnalyzeRule.MAX_LIST_RESULTS) break;
+        }
       }
       let filtered = parsed.excludeIndices.length === 0 ? res : this.excludeIndices(res, parsed.excludeIndices);
       if (containsText) filtered = filtered.filter(item => this.stripHtml(item).includes(containsText));
@@ -1886,6 +2044,30 @@ export class AnalyzeRule {
     } catch (_) {
       return [];
     }
+  }
+
+  /**
+   * html 是整页（content）时返回共用的开始标签表：第二次整页查询起才建，见 rootQueries。
+   * 不是整页（选择器链后面几段、:has 里的子元素）或内容太短时返回 null，照旧逐次扫描。
+   */
+  private rootTagIndex(html: string): PageTagIndex | null {
+    if (html.length < AnalyzeRule.rootIndexMinLength || html.length !== this.content.length || html !== this.content) {
+      return null;
+    }
+    if (this.rootTags !== null) return this.rootTags;
+    this.rootQueries++;
+    if (this.rootQueries < 2) return null;
+    this.rootTags = new PageTagIndex(html);
+    return this.rootTags;
+  }
+
+  /** 要求的 id、class 值必然原样出现在属性文本里：先用 indexOf 排除，省掉逐个标签的属性正则。 */
+  private static attrsMayMatch(attrText: string, parsed: ParsedSimpleSelector): boolean {
+    if (parsed.id && attrText.indexOf(parsed.id) < 0) return false;
+    for (const cls of parsed.classes) {
+      if (cls && attrText.indexOf(cls) < 0) return false;
+    }
+    return true;
   }
 
   /** 拆出 :contains / :has / :not / 位置伪类，剩下的部分交给 parseSimpleSelector。只依赖选择器文本。 */
