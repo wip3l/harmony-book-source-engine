@@ -316,6 +316,41 @@ try {
         }
       }
     }
+
+    // 2b) 文字选择器（text.xxx）先用 indexOf 预筛元素：正文里混入数字实体、命名实体、空格和内嵌标签，
+    // 结果必须与关掉预筛逐个元素计算相同。
+    const texts = ['文字1', '文&#23383;1', '文字&nbsp;1', '文字 1', 'A&amp;B', '文<b>字</b>1', '字1文', '&#x6587;字1', '文字12'];
+    const textRules = ['text.文字1@html', 'text.文字@text', 'text.文字 1@html', 'text.A&B@text', 'text.字1@ownText',
+      'text.文@html', 'text.<b>@text'];
+    const prefilter = AnalyzeRule.ownTextMayContain;
+    // 第 0 轮是固定页面：每段文字单独放在叶子元素里，预筛判断错了必然漏掉元素；其余轮次随机生成。
+    for (let round = 0; round <= 40; round++) {
+      let html = '<html><body>';
+      if (round === 0) {
+        html += `<div>${texts.map((text, i) => `<p class="t${i}">${text}</p>`).join('')}</div>`;
+      } else {
+        for (let i = 0; i < 25; i++) html += piece(0).replace(/文字\d+/g, () => texts[rand(texts.length)]);
+      }
+      html += '</body></html>';
+      for (const rule of textRules) {
+        AnalyzeRule.ownTextMayContain = () => true;
+        let expected;
+        try {
+          expected = JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule));
+        } finally {
+          AnalyzeRule.ownTextMayContain = prefilter;
+        }
+        const shared = new AnalyzeRule(html, BASE_URL);
+        shared.getStringList('div@text');
+        for (const actual of [JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule)),
+          JSON.stringify(shared.getStringList(rule))]) {
+          assertions++;
+          if (expected !== actual) {
+            throw new Error(`文字选择器预筛后结果不同（第 ${round} 轮）：${rule}\n  full:   ${expected}\n  filter: ${actual}`);
+          }
+        }
+      }
+    }
   } finally {
     AnalyzeRule.rootIndexMinLength = defaultMinLength;
   }

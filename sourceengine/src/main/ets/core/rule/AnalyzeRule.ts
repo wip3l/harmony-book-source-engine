@@ -82,21 +82,40 @@ class ElementSpanIndex {
     const lower = tag.toLowerCase();
     if (isVoidHtmlTag(lower)) return startTag;
     if (!startTag.endsWith('/>')) {
-      let table = this.ends.get(lower);
-      if (!table) {
-        const count = (this.counts.get(lower) || 0) + 1;
-        this.counts.set(lower, count);
-        if (count > ElementSpanIndex.DIRECT_LIMIT) {
-          table = this.pairTags(tag);
-          this.ends.set(lower, table);
-        }
-      }
+      const table = this.tableFor(lower, tag);
       if (table) {
         const end = table.get(startIndex);
         if (end !== undefined) return end < 0 ? startTag : this.html.substring(startIndex, end);
       }
     }
     return sliceElementByDepth(this.html, startIndex, startTag, tag);
+  }
+
+  /** slice 切出的元素在整段里的结束位置；不切字符串，供只需判断范围的地方先筛掉大多数元素。 */
+  endOf(startIndex: number, startTag: string, tag: string): number {
+    const lower = tag.toLowerCase();
+    if (isVoidHtmlTag(lower)) return startIndex + startTag.length;
+    if (!startTag.endsWith('/>')) {
+      const table = this.tableFor(lower, tag);
+      if (table) {
+        const end = table.get(startIndex);
+        if (end !== undefined) return end < 0 ? startIndex + startTag.length : end;
+      }
+    }
+    return startIndex + sliceElementByDepth(this.html, startIndex, startTag, tag).length;
+  }
+
+  private tableFor(lower: string, tag: string): Map<number, number> | undefined {
+    let table = this.ends.get(lower);
+    if (!table) {
+      const count = (this.counts.get(lower) || 0) + 1;
+      this.counts.set(lower, count);
+      if (count > ElementSpanIndex.DIRECT_LIMIT) {
+        table = this.pairTags(tag);
+        this.ends.set(lower, table);
+      }
+    }
+    return table;
   }
 
   private pairTags(tag: string): Map<number, number> {
@@ -1789,6 +1808,10 @@ export class AnalyzeRule {
     const expected = this.normalizeVisibleText(parts[0].substring(5));
     if (!expected) return [];
     const matches: string[] = [];
+    const words = AnalyzeRule.literalWords(expected);
+    const hits = AnalyzeRule.literalHits(this.content, words);
+    // 元素按开始位置排列；开始位置已过最后一处命中的元素，范围里不可能再有命中，后面的都不必看。
+    const lastHit = hits === null ? Number.MAX_SAFE_INTEGER : (hits.length > 0 ? hits[hits.length - 1] : -1);
     // Keep compatible with Legado's `text.xxx` selector, which delegates to
     // Jsoup getElementsContainingOwnText(): match a substring of the
     // element's own/direct text rather than requiring the whole text to be
@@ -1796,7 +1819,13 @@ export class AnalyzeRule {
     const index = this.rootTagIndex(this.content);
     if (index !== null) {
       for (const entry of index.all()) {
+        if (entry.index > lastHit) break;
+        if (hits !== null &&
+          !AnalyzeRule.hasHitIn(hits, entry.index, index.spans.endOf(entry.index, entry.startTag, entry.tag))) {
+          continue;
+        }
         const element = index.spans.slice(entry.index, entry.startTag, entry.tag);
+        if (!AnalyzeRule.ownTextMayContain(element, words)) continue;
         if (this.normalizeVisibleText(this.extractOwnText(element)).includes(expected)) matches.push(element);
         if (matches.length >= 100) break;
       }
@@ -1806,7 +1835,12 @@ export class AnalyzeRule {
       const spans = new ElementSpanIndex(this.content);
       let match: RegExpExecArray | null;
       while ((match = re.exec(this.content)) !== null) {
+        if (match.index > lastHit) break;
+        if (hits !== null && !AnalyzeRule.hasHitIn(hits, match.index, spans.endOf(match.index, match[0], match[1]))) {
+          continue;
+        }
         const element = spans.slice(match.index, match[0], match[1]);
+        if (!AnalyzeRule.ownTextMayContain(element, words)) continue;
         if (this.normalizeVisibleText(this.extractOwnText(element)).includes(expected)) matches.push(element);
         if (matches.length >= 100) break;
       }
@@ -1820,6 +1854,64 @@ export class AnalyzeRule {
       return matches.map(item => this.extractAttr(item, this.normalizeAttrName(extractor))).filter(value => value.length > 0);
     }
     return [];
+  }
+
+  /**
+   * 文字选择器的预筛词：按空格拆开的每个词都不含实体解码会产生的字符（& < > " '）时才可预筛，否则返回 null。
+   * 整页几万个元素逐个算“自身文字”要跑十几个正则，大网页在方舟上要一秒多；先用 indexOf 排除绝大多数元素。
+   */
+  private static literalWords(expected: string): string[] | null {
+    const words = expected.split(' ').filter((word: string): boolean => word.length > 0);
+    for (const word of words) {
+      if (/[&<>"']/.test(word)) return null;
+    }
+    return words.length > 0 ? words : null;
+  }
+
+  /**
+   * 元素的自身文字只由它源码里的字符去掉标签、解码实体、合并空白得到。命名实体只解出空白和 & < > " '，
+   * 所以不含数字实体（&#）的元素里，自身文字若含某个不带这些字符的词，这个词必在源码里原样出现。
+   */
+  /**
+   * 能通过 ownTextMayContain 的元素，源码里必有最长的那个词或“&#”。先在整页记下这两者出现的位置（升序），
+   * 元素范围里一处都没有就不必切出元素；整页几万个元素时切字符串本身就要几百毫秒。
+   */
+  private static literalHits(content: string, words: string[] | null): number[] | null {
+    if (words === null) return null;
+    let longest = words[0];
+    for (const word of words) {
+      if (word.length > longest.length) longest = word;
+    }
+    const hits: number[] = [];
+    for (const needle of [longest, '&#']) {
+      let at = content.indexOf(needle);
+      while (at >= 0) {
+        hits.push(at);
+        at = content.indexOf(needle, at + 1);
+      }
+    }
+    hits.sort((a: number, b: number): number => a - b);
+    return hits;
+  }
+
+  /** 升序位置表里有没有落在 [start, end) 的。 */
+  private static hasHitIn(hits: number[], start: number, end: number): boolean {
+    let low = 0;
+    let high = hits.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (hits[mid] < start) low = mid + 1;
+      else high = mid;
+    }
+    return low < hits.length && hits[low] < end;
+  }
+
+  private static ownTextMayContain(element: string, words: string[] | null): boolean {
+    if (words === null || element.includes('&#')) return true;
+    for (const word of words) {
+      if (!element.includes(word)) return false;
+    }
+    return true;
   }
 
   private normalizeVisibleText(value: string): string {
