@@ -248,6 +248,16 @@ try {
   // 同一页面多次整页查询时改查开始标签表（PageTagIndex），结果必须与每次重新扫描相同。
   // 1) 基准用例：同一个解析器依次跑全部规则（建表门槛调到 0），与上面每条新建解析器的结果逐条比较。
   const defaultMinLength = AnalyzeRule.rootIndexMinLength;
+  // 参照结果一律走正则扫描：建表门槛调到极大，算完恢复。
+  const scanning = (fn) => {
+    const saved = AnalyzeRule.rootIndexMinLength;
+    AnalyzeRule.rootIndexMinLength = Number.MAX_SAFE_INTEGER;
+    try {
+      return fn();
+    } finally {
+      AnalyzeRule.rootIndexMinLength = saved;
+    }
+  };
   AnalyzeRule.rootIndexMinLength = 0;
   try {
     for (const [name, html] of Object.entries(PAGES)) {
@@ -291,13 +301,15 @@ try {
       if (rand(2)) attrs.push(`class="${classes[rand(classes.length)]}${rand(3) ? '' : ' ' + classes[rand(classes.length)]}"`);
       if (rand(4) === 0) attrs.push(`id="${classes[rand(classes.length)]}"`);
       if (rand(5) === 0) attrs.push(`title="<${tags[rand(tags.length)]} class='name'>"`);
+      if (rand(7) === 0) attrs.push(`data-x="</${tags[rand(tags.length)]}>"`);
       if (rand(6) === 0) attrs.push(`href='/b/${rand(99)}.html'`);
       const open = `<${tag}${attrs.length ? ' ' + attrs.join(' ') : ''}${rand(9) === 0 ? ' /' : ''}>`;
       if (tag === 'img' || tag === 'br') return open;
       let inner = rand(3) ? `文字${rand(50)}` : '';
       if (depth < 4) for (let i = rand(4); i > 0; i--) inner += piece(depth + 1);
       if (rand(10) === 0) inner += '<!-- <div class="name">注释</div> -->';
-      return `${open}${inner}${rand(8) === 0 ? '' : `</${tag}>`}`;
+      const closes = [`</${tag}>`, `</${tag.toUpperCase()} >`, `</${tag}\n>`, `</${tag}x>`, `< /${tag}>`];
+      return `${open}${inner}${rand(8) === 0 ? '' : closes[rand(5) === 0 ? rand(closes.length) : 0]}`;
     };
     const fuzzRules = ['.name@text', 'div.name@html', 'class.book-name@text', '#info@text', 'div@text', 'a@href',
       'li.x@text', 'dd, span.book@text', '.book .name@text', 'id.name@tag.a@href', 'tag.div.1@text', 'section.info@html',
@@ -308,21 +320,36 @@ try {
       html += '</body></html>';
       const shared = new AnalyzeRule(html, BASE_URL);
       for (const rule of fuzzRules) {
-        const expected = JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule));
+        const expected = scanning(() => JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule)));
         const actual = JSON.stringify(shared.getStringList(rule));
         assertions++;
         if (expected !== actual) {
           throw new Error(`随机页面共用开始标签表后结果不同（第 ${round} 轮）：${rule}\n  scan:  ${expected}\n  index: ${actual}`);
         }
       }
+      // 一遍配好全部标签（endOf）与按标签名逐个用正则配对、数深度（slice）给出的元素结束位置必须相同。
+      const index = shared.rootTags;
+      const Spans = index.spans.constructor;
+      const once = new Spans(html);
+      const perTag = new Spans(html);
+      for (const entry of index.all()) {
+        const end = once.endOf(entry.index, entry.startTag, entry.tag);
+        const sliced = perTag.slice(entry.index, entry.startTag, entry.tag);
+        assertions++;
+        if (html.substring(entry.index, end) !== sliced) {
+          throw new Error(`一遍配对的结束位置不对（第 ${round} 轮，位置 ${entry.index} ${entry.startTag}）：` +
+            `${end} 对 ${entry.index + sliced.length}`);
+        }
+      }
     }
 
-    // 2b) 文字选择器（text.xxx）先用 indexOf 预筛元素：正文里混入数字实体、命名实体、空格和内嵌标签，
-    // 结果必须与关掉预筛逐个元素计算相同。
+    // 2b) 文字选择器（text.xxx）先按词出现的位置与 indexOf 预筛元素：正文里混入数字实体、命名实体、空格和内嵌标签，
+    // 结果必须与关掉两道预筛、逐个元素计算相同（走正则扫描与走开始标签表都比）。
     const texts = ['文字1', '文&#23383;1', '文字&nbsp;1', '文字 1', 'A&amp;B', '文<b>字</b>1', '字1文', '&#x6587;字1', '文字12'];
     const textRules = ['text.文字1@html', 'text.文字@text', 'text.文字 1@html', 'text.A&B@text', 'text.字1@ownText',
       'text.文@html', 'text.<b>@text'];
     const prefilter = AnalyzeRule.ownTextMayContain;
+    const hitsOf = AnalyzeRule.literalHits;
     // 第 0 轮是固定页面：每段文字单独放在叶子元素里，预筛判断错了必然漏掉元素；其余轮次随机生成。
     for (let round = 0; round <= 40; round++) {
       let html = '<html><body>';
@@ -334,16 +361,18 @@ try {
       html += '</body></html>';
       for (const rule of textRules) {
         AnalyzeRule.ownTextMayContain = () => true;
+        AnalyzeRule.literalHits = () => null;
         let expected;
         try {
-          expected = JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule));
+          expected = scanning(() => JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule)));
         } finally {
           AnalyzeRule.ownTextMayContain = prefilter;
+          AnalyzeRule.literalHits = hitsOf;
         }
         const shared = new AnalyzeRule(html, BASE_URL);
         shared.getStringList('div@text');
-        for (const actual of [JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule)),
-          JSON.stringify(shared.getStringList(rule))]) {
+        for (const actual of [scanning(() => JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule))),
+          JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule)), JSON.stringify(shared.getStringList(rule))]) {
           assertions++;
           if (expected !== actual) {
             throw new Error(`文字选择器预筛后结果不同（第 ${round} 轮）：${rule}\n  full:   ${expected}\n  filter: ${actual}`);
