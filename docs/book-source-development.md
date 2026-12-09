@@ -1250,15 +1250,48 @@ function videoContent(ctx) {
 |---|---|
 | `when` | 为假时整个评论功能不生效，也不发统计请求 |
 | `stats` | 统计接口，结果绑定为 `stats` |
-| `counts` | 每段评论数：对象的键（或列表下标）是正文行号，值是条数。行号按 `text` 结果的换行切分，从 0 开始。写了 `paragraphUrl` 或 `page` 时必填 |
-| `hot` | 可选，每段热评。写成表达式时，结果的键（或列表下标）同 `counts`，值是评论文字，或 `{ "text": "…", "likes": "1.2k" }`；统计接口本身不带评论原文时写成对象按段请求，见下。只对有气泡的段落生效，参考宿主在开启热评卡片时把它画在段落下方，点卡片与点气泡打开同一个评论页；取值失败只是不显示卡片 |
+| `counts` | 每段评论数：对象的键（或列表下标）是段落编号，值是条数。编号规则见[段落编号](#段落编号)。写了 `paragraphUrl` 或 `page` 时必填 |
+| `hot` | 可选，每段热评。写成表达式时，结果的键（或列表下标）是段落编号，值是评论文字或 `{ "text": "…", "likes": "1.2k" }`；也可以返回 `[{ "line": 3, "text": "…", "likes": "1.2k" }]` 一次给出整章，见[只给热评](#只给热评)。统计接口本身不带评论原文时写成对象按段请求，见[按段请求热评](#按段请求热评)。参考宿主在开启热评卡片时把它画在段落下方，点卡片与点气泡打开同一个评论页；取值失败只是不显示卡片 |
 | `chapterHot` | 可选，本章说卡片上显示的热评与评论条数，见[本章说热评](#本章说热评)。需要同时有 `chapterUrl` 或 `chapterPage` |
 | `paragraphUrl` | 段评页地址，可用 `para.index`、`para.count`、`para.text`（该段前 90 个字） |
 | `chapterUrl` | 整章评论页地址，可用 `total`（各段条数之和）。有值时章末显示「本章说」入口 |
 | `page`、`chapterPage` | 内联段评／章评页面，见[内联评论页](#内联评论页点击后取数和生成-html)；需宿主接入支持 |
 | `max` | 一章最多显示多少个气泡，默认 300，也是上限；想少显示时调小 |
 
-`paragraphUrl`、`chapterUrl`、`page`、`chapterPage` 至少写一个。统计接口失败时正文照常显示，只是没有气泡。评论只对文本正文生效。
+`paragraphUrl`、`chapterUrl`、`page`、`chapterPage` 和表达式写法的 `hot` 至少写一个。统计接口失败时正文照常显示，只是没有气泡。评论只对文本正文生效。
+
+#### 段落编号
+
+`counts` 和 `hot` 的键都是段落编号，从 0 开始：
+
+- 正文按换行切分，每行一个编号，空行也占编号。标记插在行尾文字后面；行尾的 `</p>`、`</div>`、`<br>` 等结束标签留在标记之后，气泡不会掉到下一行。
+- 正文是 HTML、且有一行里写了不止一段（如整章 `<p>甲</p><p>乙</p>` 连在一行）时，改按段落编号：换行和 `</p>`、`</div>`、`</h1>`～`</h6>`、`</li>`、`</blockquote>`、`<br>` 都算段落边界，只给有文字的段落按顺序编号，空段和只有图片的段落不算。标记插在该段文字后面、结束标签之前。
+
+站点接口的段号不含标题、或从 1 开始时，在表达式里自己换算。编号超出正文段数的条目忽略。
+
+#### 只给热评
+
+很多站点的段评接口一次返回整章的热评（段号、文字、赞数），却没有可以打开的评论网页。这时只写表达式写法的 `hot` 即可，不需要 `counts` 和段评地址：
+
+```json
+"comments": {
+  "stats": { "url": "{{server}}/api/chapter/hot?chapter={{d.id}}" },
+  "hot": "= hotList(stats.data)"
+}
+```
+
+```json
+"js": "function hotList(data) {
+  return data.items.map(it => ({ line: it.paraIndex, text: it.content, likes: it.likeCount }));
+}"
+```
+
+- 结果可以是 `{ 段落编号: 文字或 { text, likes, emojis } }`、按下标对应段落的列表，或 `[{ line, text, likes, emojis }]`。列表里只要有条目带 `line`，就按 `line` 归位，没有 `line` 的条目忽略；同一段给了多条时用第一条。
+- 正文阶段用了 `script` 时，可以让脚本把热评和正文一起返回，`hot` 从页面数据里取（例如 `"= data.hot"`），不必另发 `stats` 请求。
+- 有条数（`counts`）的段落照常显示气泡，热评跟着气泡；没有条数的段落只画热评卡，不画气泡。读者关掉热评卡片时，只有热评的段落什么都不显示。
+- 点只有热评的卡片：书源有本章评论页（`chapterUrl` 或 `chapterPage`）时打开它；没有时卡片只供阅读，点到它照常翻页或呼出菜单。
+- 一章最多显示 `max` 张这样的卡片（默认 300），与气泡分开计数。参考宿主按读者设置的每页上限画热评卡，超出的段落这一页不显示。
+- 旧版宿主要求 `paragraphUrl`、`chapterUrl`、`page`、`chapterPage` 至少一个，只写 `hot` 的书源在旧宿主上会被拒绝导入；需要兼容时再写上 `chapterUrl`。
 
 #### 按段请求热评
 
@@ -2246,7 +2279,7 @@ function verifyAndCheck(ctx) {
 | 表单登录需要 login.form / login.submit 需要 url 和 ok | 表单登录的必填项 |
 | actions 的每一项都需要 label，以及 url、open 或 script | 按钮缺少文字或动作 |
 | cache.xxx 需要 url 和 value | 复用值缺少请求或取值规则 |
-| content.comments 需要 paragraphUrl、chapterUrl、page 或 chapterPage / 使用 paragraphUrl/page 时需要 counts | 评论入口的必填项；旧宿主不支持 page-only |
+| content.comments 需要 paragraphUrl、chapterUrl、page、chapterPage 或表达式写法的 hot / 使用 paragraphUrl/page 时需要 counts | 评论入口的必填项；旧宿主不支持 page-only 和只写 hot |
 | content.imageDecode … | 见[图片解密](#图片解密-imagedecode)，报错里写明了哪个字段 |
 | coverDecode 需要 AES/CBC/PKCS7Padding 或 AES/CBC/NoPadding、16/24/32 字节的 key，以及 iv 或 ivPrefixBytes:16 | 封面解密参数不完整或密钥长度不对 |
 | coverDecode.script 不能与 algorithm/key/iv/keyEncoding/ivPrefixBytes 混用 | 脚本解密和 AES 参数只能选一种 |

@@ -22,8 +22,8 @@ import { HttpHeaderValues } from '../http/HttpHeaderValues';
 import { NativeCommentPage } from './NativeCommentPage';
 import { SourceCoverUrl } from './SourceCoverUrl';
 import type {
-  NativeBookInput, NativeBookRecord, NativeContentResult, NativeMenuEntry, NativeRequest, NativeResponse,
-  NativeRunnerHost
+  NativeBookInput, NativeBookRecord, NativeContentResult, NativeMenuEntry, NativeParagraphComment, NativeRequest,
+  NativeResponse, NativeRunnerHost
 } from './NativeSourceRunner';
 import { NativeSourceSpec } from './NativeSourceSpec';
 import { NativeSourceCrypto } from './NativeSourceCrypto';
@@ -1137,12 +1137,25 @@ export class NativeSourceService {
     if (result.paragraphComments.length === 0 && !result.chapterCommentUrl && result.links.length === 0) {
       return result.text;
     }
-    const lines = result.text.split('\n');
-    for (const comment of result.paragraphComments) {
-      if (comment.line < 0 || comment.line >= lines.length) continue;
-      lines[comment.line] += ReaderActionMarker.create(`段评 ${comment.count > 99 ? '99+' : comment.count}`,
-        comment.url, '段评', comment.preview || '', comment.likes || '', '', [], comment.emojis || {});
+    // 段评标记插在各段文字末尾（HTML 段落的结束标签之前），位置由 NativeSourceRunner.commentParagraphs 算好。
+    const placed = result.paragraphComments
+      .filter((comment: NativeParagraphComment): boolean => Number.isInteger(comment.at) && comment.at >= 0 &&
+        comment.at <= result.text.length)
+      .sort((a: NativeParagraphComment, b: NativeParagraphComment): number => a.at - b.at || a.line - b.line);
+    const pieces: string[] = [];
+    let cursor = 0;
+    for (const comment of placed) {
+      const marker = comment.cardOnly ?
+        ReaderActionMarker.create('热评', comment.url, '热评', comment.preview || '', comment.likes || '', '', [],
+          comment.emojis || {}, true) :
+        ReaderActionMarker.create(`段评 ${comment.count > 99 ? '99+' : comment.count}`,
+          comment.url, '段评', comment.preview || '', comment.likes || '', '', [], comment.emojis || {});
+      if (!marker) continue;
+      pieces.push(result.text.substring(cursor, comment.at), marker);
+      cursor = comment.at;
     }
+    pieces.push(result.text.substring(cursor));
+    const lines = pieces.join('').split('\n');
     for (const link of result.links) {
       // 请求按钮把渲染好的请求编进标记地址，点击时由 runReaderAction 取出执行。
       const target = link.request ? NativeSourceService.READER_ACTION_SCHEME +

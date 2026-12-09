@@ -226,10 +226,14 @@ export interface NativeMenuEntry {
 }
 
 export interface NativeParagraphComment {
-  /** 正文行号（按换行切分后的下标）。 */
+  /** 段落编号：按换行切分后的下标；一行写了多段的 HTML 正文按段落编号，见 NativeSourceRunner.commentParagraphs。 */
   line: number;
+  /** 标记插入正文的位置：该段文字末尾，HTML 段落的结束标签之前。 */
+  at: number;
   count: number;
   url: string;
+  /** 只有热评卡、没有气泡（书源没给这一段的条数）。 */
+  cardOnly?: boolean;
   /** 该段热评原文，空串表示没有。 */
   preview?: string;
   likes?: string;
@@ -321,6 +325,13 @@ interface ListedFetch {
   page: StagePage | null;
   error: Object | null;
   failedAt: number;
+}
+
+/** 正文里能挂段评的一段：plain 是去掉标签的文字，at 是标记插入位置。 */
+export interface NativeCommentParagraph {
+  raw: string;
+  plain: string;
+  at: number;
 }
 
 interface InlineParagraph {
@@ -1335,6 +1346,88 @@ export class NativeSourceRunner {
     return result;
   }
 
+  /**
+   * hot 表达式的结果统一成 { 段落编号: 值 }。列表里的条目带 line 时按 line 归位（[{ line, text, likes }]，
+   * 一次给出整章）；否则列表下标就是段落编号，与对象写法相同。
+   */
+  static hotMap(hot: NativeValue): Record<string, NativeValue> {
+    const result: Record<string, NativeValue> = {};
+    if (!hot || typeof hot !== 'object') return result;
+    if (!Array.isArray(hot)) return hot as Record<string, NativeValue>;
+    const list = hot as NativeValue[];
+    const byLine = list.some((item: NativeValue): boolean => !!item && typeof item === 'object' && !Array.isArray(item) &&
+      (item as Record<string, NativeValue>)['line'] !== undefined);
+    list.forEach((item: NativeValue, index: number): void => {
+      if (!byLine) {
+        result[String(index)] = item;
+        return;
+      }
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+      const raw = (item as Record<string, NativeValue>)['line'];
+      if (raw === undefined || raw === null || raw === '') return;
+      const line = Math.floor(NativeExpr.toNumber(raw));
+      const key = String(line);
+      // 同一段给了多条时用第一条。
+      if (Number.isInteger(line) && line >= 0 && result[key] === undefined) result[key] = item;
+    });
+    return result;
+  }
+
+  private static readonly COMMENT_BOUNDARY: RegExp =
+    /<\/(?:p|div|h[1-6]|li|blockquote|section|article)\s*>|<br\s*\/?>/gi;
+  /** 段末的标签和空白：标记放在最后一个字后面，</p>、<br>、段末插图都留在它后面。 */
+  private static readonly COMMENT_TAIL: RegExp = /(?:\s*<[^>]*>)*\s*$/;
+
+  private static plainText(value: string): string {
+    return value.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim();
+  }
+
+  /**
+   * 正文里能挂段评的段落。平常按换行切分，空行也占一个编号，标记放在这一行最后一个字后面（行尾的 </p>、
+   * <br>、插图等之前：宿主把它们换成段落分隔，放在后面气泡会掉到下一行）。正文是一行里写了好几段的 HTML 时，
+   * 按换行和 </p>、</div>、<br> 等段落边界切分，只给有文字的段落按顺序编号，空段不算。
+   */
+  static commentParagraphs(text: string): NativeCommentParagraph[] {
+    const lines = text.split('\n');
+    let html = false;
+    for (const line of lines) {
+      const parts = line.split(NativeSourceRunner.COMMENT_BOUNDARY);
+      let filled = 0;
+      for (const part of parts) {
+        if (NativeSourceRunner.plainText(part)) filled++;
+      }
+      if (filled > 1) {
+        html = true;
+        break;
+      }
+    }
+    const result: NativeCommentParagraph[] = [];
+    if (!html) {
+      let start = 0;
+      for (const line of lines) {
+        result.push({ raw: line, plain: NativeSourceRunner.plainText(line),
+          at: start + line.replace(NativeSourceRunner.COMMENT_TAIL, '').length });
+        start += line.length + 1;
+      }
+      return result;
+    }
+    const boundary = /\n|<\/(?:p|div|h[1-6]|li|blockquote|section|article)\s*>|<br\s*\/?>/gi;
+    let start = 0;
+    let match = boundary.exec(text);
+    while (true) {
+      const end = match ? match.index : text.length;
+      const raw = text.substring(start, end);
+      const plain = NativeSourceRunner.plainText(raw);
+      if (plain) {
+        result.push({ raw: raw, plain: plain, at: start + raw.replace(NativeSourceRunner.COMMENT_TAIL, '').length });
+      }
+      if (!match) break;
+      start = match.index + match[0].length;
+      match = boundary.exec(text);
+    }
+    return result;
+  }
+
   /** hot 规则里某一行的热评：值是文字，或 { text, likes, emojis }。 */
   private static hotEntry(hot: NativeValue, key: string): NativeHotEntry {
     if (!hot || typeof hot !== 'object') return { text: '', likes: '', emojis: {} };
@@ -1370,7 +1463,7 @@ export class NativeSourceRunner {
       const line = Number(key);
       const count = Math.floor(NativeExpr.toNumber(record[key]));
       if (!Number.isInteger(line) || line < 0 || line >= lines.length || count <= 0) continue;
-      const plain = lines[line].replace(/<[^>]+>/g, '').trim();
+      const plain = NativeSourceRunner.plainText(lines[line]);
       if (!plain) continue;
       candidates.push({ index: line, count: count, text: plain.length > 90 ? plain.substring(0, 90) : plain,
         hash: '', fallbackUrl: '' });
@@ -1512,23 +1605,25 @@ export class NativeSourceRunner {
     const context: InlineContext = { sourceUrl: this.definition.url, savedAt: Date.now(), values: '', paragraphs: [], total: 0,
       chapterHash: inline ? this.host.digest('SHA256', text) : '', chapterUrl: '' };
     let total = 0;
+    const paragraphs = NativeSourceRunner.commentParagraphs(text);
+    const lines = paragraphs.map((item: NativeCommentParagraph): string => item.raw);
+    const limit = Math.max(1, Math.min(Number(spec.max) || DEFAULT_COMMENT_BUBBLES, MAX_COMMENT_BUBBLES));
+    // 热评只是卡片上的附加文字，取不到时照常显示气泡。
+    let hot: NativeValue = null;
+    const bubbled: Set<number> = new Set<number>();
     if ((spec.paragraphUrl || spec.page || spec.chapterPage) && spec.counts) {
       const counts = (await this.value(spec.counts, scope));
-      const lines = text.split('\n');
-      // 热评只是卡片上的附加文字，取不到时照常显示气泡。
-      let hot: NativeValue = null;
       try {
         if (this.contextRebuild) {
           hot = null;
         } else if (typeof spec.hot === 'string' && spec.hot) {
-          hot = await this.value(spec.hot, scope);
+          hot = NativeSourceRunner.hotMap(await this.value(spec.hot, scope));
         } else if (spec.hot && typeof spec.hot === 'object') {
           hot = await this.fetchHotComments(spec.hot, counts, lines, scope);
         }
       } catch (_) {
         hot = null;
       }
-      const limit = Math.max(1, Math.min(Number(spec.max) || DEFAULT_COMMENT_BUBBLES, MAX_COMMENT_BUBBLES));
       const keys = counts && typeof counts === 'object' ? Object.keys(counts) : [];
       keys.sort((a: string, b: string): number => Number(a) - Number(b));
       for (const key of keys) {
@@ -1538,7 +1633,7 @@ export class NativeSourceRunner {
         total += count;
         if (line < 0 || line >= lines.length ||
           (inline ? context.paragraphs.length : result.paragraphComments.length) >= limit) continue;
-        const plain = lines[line].replace(/<[^>]+>/g, '').trim();
+        const plain = paragraphs[line].plain;
         if (!plain) continue;
         const para = { index: line, count: count, text: plain.length > 90 ? plain.substring(0, 90) : plain };
         const candidate = spec.paragraphUrl ? NativeExpr.resolveUrl(
@@ -1548,7 +1643,8 @@ export class NativeSourceRunner {
         context.paragraphs.push({ index: line, count: count, text: para.text, hash: hash, fallbackUrl: fallback });
         const url = spec.page ? `${NativeCommentPage.SCHEME}${contextKey}/${line}/${hash}` : fallback;
         if (url) {
-          const comment: NativeParagraphComment = { line: line, count: count, url: url };
+          const comment: NativeParagraphComment = { line: line, at: paragraphs[line].at, count: count, url: url };
+          bubbled.add(line);
           const hotEntry = NativeSourceRunner.hotEntry(hot, key);
           if (hotEntry.text) {
             comment.preview = hotEntry.text;
@@ -1557,6 +1653,33 @@ export class NativeSourceRunner {
           }
           result.paragraphComments.push(comment);
         }
+      }
+    } else if (typeof spec.hot === 'string' && spec.hot && !this.contextRebuild) {
+      try {
+        hot = NativeSourceRunner.hotMap(await this.value(spec.hot, scope));
+      } catch (_) {
+        hot = null;
+      }
+    }
+    // 表达式写法的热评落在没有气泡的段落上时，只画热评卡（书源只给热评、不给条数，或这段没有条数）。
+    // 地址等本章评论入口定下来再填：有本章评论页时点卡片打开它，没有时卡片只看不点。
+    const cards: NativeParagraphComment[] = [];
+    if (typeof spec.hot === 'string' && hot && typeof hot === 'object') {
+      const keys = Object.keys(hot as Record<string, NativeValue>);
+      keys.sort((a: string, b: string): number => Number(a) - Number(b));
+      for (const key of keys) {
+        if (cards.length >= limit) break;
+        const line = Number(key);
+        if (!Number.isInteger(line) || line < 0 || line >= paragraphs.length || bubbled.has(line)) continue;
+        if (!paragraphs[line].plain) continue;
+        const entry = NativeSourceRunner.hotEntry(hot, key);
+        const preview = entry.text.trim();
+        if (!preview) continue;
+        const card: NativeParagraphComment = { line: line, at: paragraphs[line].at, count: 0, url: '',
+          cardOnly: true, preview: preview };
+        if (entry.likes) card.likes = entry.likes;
+        if (Object.keys(entry.emojis).length > 0) card.emojis = entry.emojis;
+        cards.push(card);
       }
     }
     if (spec.chapterUrl) {
@@ -1580,6 +1703,14 @@ export class NativeSourceRunner {
       }
       NativeSourceRunner.inlineContexts.set(contextKey, context);
       if (this.contextRebuild) this.rebuiltContext = context;
+    }
+    for (const card of cards) {
+      card.url = result.chapterCommentUrl || ReaderActionMarker.HOT_CARD_URL;
+      result.paragraphComments.push(card);
+    }
+    if (cards.length > 0 && this.host.trace) {
+      this.host.trace({ field: 'content.comments.hot', rule: typeof spec.hot === 'string' ? spec.hot : '',
+        type: 'hot-cards', count: cards.length, preview: `${cards.length} 段只有热评卡`, error: '' });
     }
     const chapterHot = await chapterHotTask;
     if (result.chapterCommentUrl && chapterHot.hots.length > 0) {

@@ -246,8 +246,9 @@ export interface NativeCommentsSpec {
   /** 每段评论数：键（或下标）是正文行号，值是条数。 */
   counts?: string;
   /**
-   * 每段热评（可选）。写成表达式时，结果的键（或下标）是正文行号，值是文字或 { text, likes }；
-   * 写成对象时按段请求，见 NativeHotCommentsSpec。有气泡的段落才用得上。
+   * 每段热评（可选）。写成表达式时，结果的键（或下标）是段落编号，值是文字或 { text, likes }，也可以是
+   * [{ line, text, likes }] 一次给出整章；没有气泡的段落只画热评卡，不需要 counts 和段评地址。
+   * 写成对象时按段请求，见 NativeHotCommentsSpec，只给有条数的段落。
    */
   hot?: string | NativeHotCommentsSpec;
   /**
@@ -834,9 +835,10 @@ export class NativeSourceSpec {
         }
       }
       if (content.comments) {
+        const standaloneHot = typeof content.comments.hot === 'string' && !!content.comments.hot;
         if (!content.comments.paragraphUrl && !content.comments.chapterUrl &&
-          !content.comments.page && !content.comments.chapterPage) {
-          errors.push('content.comments 需要 paragraphUrl、chapterUrl、page 或 chapterPage');
+          !content.comments.page && !content.comments.chapterPage && !standaloneHot) {
+          errors.push('content.comments 需要 paragraphUrl、chapterUrl、page、chapterPage 或表达式写法的 hot');
         }
         if ((content.comments.paragraphUrl || content.comments.page) && !content.comments.counts) {
           errors.push('content.comments 使用 paragraphUrl/page 时需要 counts');

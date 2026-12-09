@@ -822,8 +822,8 @@ try {
 
   const commented = await socialRunner.content(book, { url: 'https://api.example.com/content?item_id=p1', title: '', index: 0 });
   equal(commented.paragraphComments, [
-    { line: 0, count: 3, url: 'https://api.example.com/para?item=p1&i=0&t=%E7%AC%AC%E4%B8%80%E6%AE%B5&n=3' },
-    { line: 2, count: 150, url: 'https://api.example.com/para?item=p1&i=2&t=%E7%AC%AC%E4%B8%89%E6%AE%B5&n=150' }
+    { line: 0, at: 3, count: 3, url: 'https://api.example.com/para?item=p1&i=0&t=%E7%AC%AC%E4%B8%80%E6%AE%B5&n=3' },
+    { line: 2, at: 14, count: 150, url: 'https://api.example.com/para?item=p1&i=2&t=%E7%AC%AC%E4%B8%89%E6%AE%B5&n=150' }
   ], '段评：跳过 0 条、去掉标签、遵守条数上限');
   equal(commented.chapterCommentUrl, 'https://api.example.com/chapter-comments?item=p1&total=161', '章评地址与总条数');
   equal(commented.text, '第一段\n第二段\n<b>第三段</b>\n第四段', '执行器不改动正文，标记由接入层写入');
@@ -836,6 +836,54 @@ try {
   equal([statless.text.length > 0, statless.paragraphComments.length], [true, 0], '统计接口失败不影响正文');
   invalid((s) => { s.login = { url: 'not-a-url' }; }, '登录地址不合法');
   invalid((s) => { s.content.comments = { stats: { url: 'x' } }; }, '评论缺少地址');
+
+  // ---------- 只给热评：不要 counts、不要段评地址，HTML 正文按段落编号 ----------
+  {
+    const { ReaderActionMarker } = mods;
+    const hotOnly = structuredClone(social);
+    hotOnly.content.comments = { stats: { url: '{{server}}/stats?item={{d.item_id}}' },
+      hot: '= stats.hot' };
+    equal(NativeSourceSpec.validate(NativeSourceSpec.fromObject(hotOnly)), [], '只写表达式 hot 也能导入');
+    const html = '<h3>第一章</h3><p>甲段</p><p></p><p>乙段<img src="a.png"></p><br><p>丙段</p>';
+    responses['/content?item_id=p1'] = { data: { item_id: 'p1', content: html } };
+    responses['/stats'] = { hot: [{ line: 1, text: '甲的热评', likes: '1.2k' }, { line: 2, text: '乙的热评', likes: 8 },
+      { line: 2, text: '重复', likes: 1 }, { line: 9, text: '超出段数' }, { line: 3, text: '' }, { text: '没有 line' }] };
+    const hotRunner = new NativeSourceRunner(NativeSourceSpec.fromObject(hotOnly), socialHost, {});
+    const hotContent = await hotRunner.content(book, { url: 'https://api.example.com/content?item_id=p1', title: '', index: 0 });
+    equal(hotContent.paragraphComments.map((c) => [c.line, c.cardOnly, c.preview, c.likes ?? '', c.url]), [
+      [1, true, '甲的热评', '1.2k', 'legado-hot-card:'],
+      [2, true, '乙的热评', '8', 'legado-hot-card:']
+    ], '列表按 line 归位、同段取第一条、超出段数与空文字忽略、没有评论页时只看不点');
+    equal(hotContent.paragraphComments.map((c) => html.substring(c.at - 2, c.at + 4)), ['甲段</p>', '乙段<img'],
+      'HTML 段落：标题算一段、空段不算，标记插在最后一个字后面、段末插图之前');
+
+    const withChapter = structuredClone(hotOnly);
+    withChapter.content.comments.chapterUrl = '{{server}}/chapter-comments?item={{d.item_id}}';
+    const chapterContent = await new NativeSourceRunner(NativeSourceSpec.fromObject(withChapter), socialHost, {})
+      .content(book, { url: 'https://api.example.com/content?item_id=p1', title: '', index: 0 });
+    equal(chapterContent.paragraphComments.map((c) => c.url), [
+      'https://api.example.com/chapter-comments?item=p1', 'https://api.example.com/chapter-comments?item=p1'
+    ], '有本章评论页时点只有热评的卡片打开它');
+
+    // 有条数的段落照常是气泡带热评，其余段落只画卡片；每行一段的 HTML 标记放在 </p> 前。
+    const mixed = structuredClone(social);
+    mixed.content.comments.hot = '= stats.hot';
+    delete mixed.content.comments.when;
+    responses['/content?item_id=p1'] = { data: { item_id: 'p1', content: '<p>一</p>\n<p>二</p>\n\n<p>三</p>' } };
+    responses['/stats'] = { paras: { '0': 4 }, hot: { '0': '一的热评', '1': { text: '二的热评', likes: 3 }, '2': '空行' } };
+    const mixedContent = await new NativeSourceRunner(NativeSourceSpec.fromObject(mixed), socialHost, {})
+      .content(book, { url: 'https://api.example.com/content?item_id=p1', title: '', index: 0 });
+    equal(mixedContent.paragraphComments.map((c) => [c.line, c.at, !!c.cardOnly, c.count, c.preview]), [
+      [0, 4, false, 4, '一的热评'], [1, 13, true, 0, '二的热评']
+    ], '气泡段带热评、无条数段只画卡片、空行不挂卡片、标记在 </p> 前');
+
+    const card = ReaderActionMarker.create('热评', ReaderActionMarker.HOT_CARD_URL, '热评', '好', '1', '', [], {}, true);
+    equal([ReaderActionMarker.parse(card).cardOnly, ReaderActionMarker.isDisplayOnly(card)], [true, true], '只有卡片的标记');
+    const bubble = ReaderActionMarker.create('段评 3', 'https://x.test/c', '段评', '好');
+    equal([ReaderActionMarker.parse(bubble).cardOnly, ReaderActionMarker.isDisplayOnly(bubble)], [false, false], '普通段评标记');
+    equal(ReaderActionMarker.parse(ReaderActionMarker.create('热评', 'https://x.test/c', '热评', '', '', '', [], {}, true))
+      .cardOnly, false, '没有热评文字时不算只有卡片');
+  }
 
   // ---------- 正文末尾的链接按钮 ----------
   const linked = JSON.parse(JSON.stringify(sample));
