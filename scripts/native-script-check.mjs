@@ -630,7 +630,8 @@ try {
   // 与兼容书源 exploreUrl 相同的“名称::地址”文本：按行或 && 分隔，没有 :: 的是分组标题。
   const textMenus = define({
     ...base,
-    js: "function menus() { return '排行\\n 热门 :: /rank/hot?page={{page}} && 完结::/rank/end?a=1::2\\n\\n&&'; }\n" +
+    js: "function menus() { return '排行\\n 热门 :: /rank/hot?page={{page}} && 完结::/rank/end?a=1::2\\n\\n&&" +
+      "偏移::/rank/off?p={{page-1}}&o={{(page-1)*20}}&i={{pageIndex}}'; }\n" +
       "function jsonMenus() { return JSON.stringify([{ title: 'JSON', url: '/j?p={{page}}' }]); }",
     explore: {
       menus: [{ title: '固定', url: '/fixed' }],
@@ -642,8 +643,10 @@ try {
   host = scriptHost(async (request) => JSON.stringify({ books: [{ name: request.url, id: '/b/1' }] }));
   const textRunner = new NativeSourceRunner(textMenus, host, {});
   const textEntries = await textRunner.exploreMenus();
-  equal(textEntries.map((m) => [m.title, !!m.target]), [['固定', true], ['排行', false], ['热门', true], ['完结', true]],
+  equal(textEntries.map((m) => [m.title, !!m.target]), [['固定', true], ['排行', false], ['热门', true], ['完结', true], ['偏移', true]],
     '“名称::地址”文本：按行和 && 拆分，空段跳过，没有 :: 的是分组标题');
+  equal((await textRunner.explore(textEntries[4].target, 3))[0].name, 'https://api.example.com/rank/off?p=2&o=40&i=3',
+    '文本分类地址里的 {{page-1}} 等模板按当前页求值');
   equal((await textRunner.explore(textEntries[2].target, 4))[0].name, 'https://api.example.com/rank/hot?page=4',
     '文本分类的地址去掉两边空白，{{page}} 换成页码');
   equal((await textRunner.explore(textEntries[3].target, 1))[0].name, 'https://api.example.com/rank/end?a=1::2',

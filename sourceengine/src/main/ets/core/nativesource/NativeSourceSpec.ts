@@ -165,7 +165,8 @@ export interface NativeMenuSpec {
 export interface NativeDynamicMenuSpec extends NativeRequestSpec {
   /**
    * js 里的函数名：由它代替请求返回分类（数组），不发 url 请求。脚本模式下 list 默认取返回的每一项，
-   * title 默认 $.title，target 默认 $.url（其中的 {{page}} 换成页码）。
+   * title 默认 $.title，target 默认 $.url。
+   * 打开分类时地址里的 {{ }} 按当前页求值（page、pageIndex 都是页码，可写 {{page-1}}）；脚本只跑一次，page 固定是 1。
    */
   script?: string;
   list?: string;

@@ -639,10 +639,10 @@ span.0:5@text          只有两个数字时表示范围：第 0 到第 4 个
 
 分类要按变量、缓存或别的计算得出，而不是来自某个接口时，`dynamicMenus` 写 `script`（`js` 里的函数名），不写 `url`。打开发现页时运行这个函数，返回值有两种写法：
 
-1. 分类数组 `[{ title, url }]`。`list` 默认取数组的每一项，`title` 默认 `$.title`，`target` 默认 `$.url`；`url` 里的 `{{page}}` 在打开分类时换成页码，没有 `url` 的条目是分组标题。
+1. 分类数组 `[{ title, url }]`。`list` 默认取数组的每一项，`title` 默认 `$.title`，`target` 默认 `$.url`；`url` 里的 `{{ }}` 在打开分类时按当前页求值（`page`、`pageIndex` 都是页码，`{{page}}`、`{{page-1}}`、`{{(page-1)*20}}` 都可以写），没有 `url` 的条目是分组标题。
 2. `名称::地址` 文本，与兼容书源的 `exploreUrl` 相同：按行或 `&&` 分隔，只按第一个 `::` 切分，没有 `::` 的行是分组标题。从兼容书源迁移时，拼文本的 JS 可以原样保留。
 
-返回 JSON 文本时按数组处理。返回值的形状不同时可以自己写 `list`、`title`、`target`，这时不再按 `::` 拆分。函数的 `ctx.stage` 是 `menus`，可以读 `ctx.vars`、发请求、读写 `cache`，但和发现阶段一样不能打开网页。函数出错时，有固定分类就只显示固定分类，没有就报出原因。
+返回 JSON 文本时按数组处理。返回值的形状不同时可以自己写 `list`、`title`、`target`，这时不再按 `::` 拆分。函数的 `ctx.stage` 是 `menus`，可以读 `ctx.vars`、发请求、读写 `cache`，但和发现阶段一样不能打开网页。函数只在加载分类时运行一次，此时 `ctx.page` 固定是 1，所以在函数里用 `ctx.page` 拼出的页码不会随翻页变化；随页码变的部分要写成地址里的 `{{ }}`，例如 `'热门::/rank?offset={{(page-1)*20}}'`。函数出错时，有固定分类就只显示固定分类，没有就报出原因。
 
 ```json
 "js": "function menus(ctx) {\n  var kinds = ctx.vars.mode === '女频' ? ['古言', '现言'] : ['玄幻', '都市'];\n  var lines = ['排行', '热门::/rank/hot?page={{page}}', '分类'];\n  kinds.forEach(function (k) { lines.push(k + '::/list?kind=' + encodeURIComponent(k) + '&page={{page}}'); });\n  return lines.join('\\n');\n}",

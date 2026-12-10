@@ -812,9 +812,23 @@ export class NativeSourceRunner {
     });
   }
 
+  /**
+   * 动态分类（脚本或请求返回的“名称::地址”）的地址在打开分类时才定页码：除了 {{page}}，
+   * {{page-1}}、{{(page-1)*20}}、{{pageIndex}} 这类模板也按当前页求值。分类脚本本身只跑一次，
+   * 那时 page 固定是 1，所以要跟页码变的部分得写成地址里的 {{ }}。求值失败时原样使用，不让旧书源打不开。
+   */
+  private async renderMenuUrl(url: string, scope: NativeScope): Promise<string> {
+    if (url.indexOf('{{') < 0) return url;
+    try {
+      return NativeExpr.toText(await this.template(url, scope));
+    } catch (e) {
+      return url;
+    }
+  }
+
   async explore(target: string, page: number = 1): Promise<NativeBookRecord[]> {
     const explore = this.scripted(this.requireStage(this.definition.explore, '发现'), BOOK_FIELD_NAMES);
-    const scope = (await this.baseScope('explore')).set('page', page);
+    const scope = (await this.baseScope('explore')).set('page', page).set('pageIndex', page);
     let url = '';
     let title = '';
     let menuItem: NativeValue = null;
@@ -831,7 +845,9 @@ export class NativeSourceRunner {
         item = null;
       }
       const dynamic = NativeSourceRunner.scriptedMenus(explore.dynamicMenus);
-      url = NativeExpr.toText(await this.value(dynamic.target || '', scope.child().set('item', item)));
+      const itemScope = scope.child().set('item', item);
+      url = NativeExpr.toText(await this.value(dynamic.target || '', itemScope));
+      url = await this.renderMenuUrl(url, itemScope);
       menuItem = item;
     }
     // 站点分页有固定上限（越界返回 404）时，到页就停，不再发请求；返回空列表宿主就认为到底了。
