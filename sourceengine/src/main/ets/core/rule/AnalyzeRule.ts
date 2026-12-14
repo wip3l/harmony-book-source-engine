@@ -411,6 +411,8 @@ export class AnalyzeRule {
    * 比 rootIndexMinLength 还小的内容不建表。测试可以调低（全走表）或调到极大（全走正则扫描）。
    */
   static rootIndexMinLength: number = 4096;
+  /** 算“自身文字”时，这么长以上的元素走 scanOwnTextRest，不再逐个 replace。测试调成 0 全走扫描。 */
+  static ownTextScanMinLength: number = 4096;
   private rootTags: PageTagIndex | null = null;
 
   constructor(content: string = '', baseUrl: string = '', ctx?: RuleContext) {
@@ -1941,7 +1943,10 @@ export class AnalyzeRule {
         }
         const element = index.spans.slice(entry.index, entry.startTag, entry.tag);
         if (!AnalyzeRule.ownTextMayContain(element, words)) continue;
-        if (this.normalizeVisibleText(this.extractOwnText(element)).includes(expected)) matches.push(element);
+        // 外层容器整段都含这些词，自身文字却多半没有：先在剩下的文字里查一遍，免得对大元素去标签、解码。
+        const rest = this.ownTextRest(element);
+        if (!AnalyzeRule.ownTextMayContain(rest, words)) continue;
+        if (this.normalizeVisibleText(this.finishOwnText(rest)).includes(expected)) matches.push(element);
         if (matches.length >= 100) break;
       }
     } else {
@@ -1956,7 +1961,10 @@ export class AnalyzeRule {
         }
         const element = spans.slice(match.index, match[0], match[1]);
         if (!AnalyzeRule.ownTextMayContain(element, words)) continue;
-        if (this.normalizeVisibleText(this.extractOwnText(element)).includes(expected)) matches.push(element);
+        // 外层容器整段都含这些词，自身文字却多半没有：先在剩下的文字里查一遍，免得对大元素去标签、解码。
+        const rest = this.ownTextRest(element);
+        if (!AnalyzeRule.ownTextMayContain(rest, words)) continue;
+        if (this.normalizeVisibleText(this.finishOwnText(rest)).includes(expected)) matches.push(element);
         if (matches.length >= 100) break;
       }
     }
@@ -3451,9 +3459,78 @@ export class AnalyzeRule {
   }
 
   private extractOwnText(html: string): string {
+    return this.finishOwnText(this.ownTextRest(html));
+  }
+
+  /**
+   * “自身文字”的第一步：去掉首尾标签，再把每个“开始标签…下一个结束标签”换成空格。剩下的再去标签、解码实体。
+   * 大元素（整页、body、外层容器）逐个 replace 会把几 MB 的字符串复制十几遍：文字选择器沿着祖先元素一路算下来，
+   * 5 MB 的详情页一个字段就产生上 GB 的临时字符串，共享堆来不及回收就闪退。大元素改用 indexOf 一遍扫出同样的结果，
+   * 只拼剩下的那点文字。
+   */
+  private ownTextRest(html: string): string {
+    if (html.length >= AnalyzeRule.ownTextScanMinLength) return AnalyzeRule.scanOwnTextRest(html);
     const inner = html.replace(/^<[^>]+>/, '').replace(/<\/[^>]+>\s*$/, '');
-    return this.decodeHtmlEntities(inner.replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, ' ').replace(/<[^>]+>/g, ' '))
-      .replace(/\s+/g, ' ').trim();
+    return inner.replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, ' ');
+  }
+
+  private finishOwnText(rest: string): string {
+    return this.decodeHtmlEntities(rest.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+  }
+
+  /** 与 ownTextRest 的三个正则逐字相同的结果（回归脚本随机比对），不复制整段输入。 */
+  static scanOwnTextRest(html: string): string {
+    // ^<[^>]+>：开头的标签止于第一个“>”，中间至少一个字符。
+    let start = 0;
+    if (html.charCodeAt(0) === 60) {
+      const gt = html.indexOf('>', 1);
+      if (gt > 1) start = gt + 1;
+    }
+    // <\/[^>]+>\s*$：末尾空白前最后一个字符是“>”，往前找最早的、和它之间没有别的“>”的“</”。
+    let end = html.length;
+    let tail = html.length;
+    while (tail > start && isJsWhitespaceCode(html.charCodeAt(tail - 1))) tail--;
+    if (tail - start >= 4 && html.charCodeAt(tail - 1) === 62) {
+      const previous = tail >= 2 ? html.lastIndexOf('>', tail - 2) : -1;
+      const closeAt = html.indexOf('</', Math.max(previous + 1, start));
+      if (closeAt >= 0 && closeAt + 2 <= tail - 2) end = closeAt;
+    }
+    // <[^>]+>[\s\S]*?<\/[^>]+>，全局替换成空格。
+    const parts: string[] = [];
+    let pos = start;
+    let from = start;
+    while (from < end) {
+      const lt = html.indexOf('<', from);
+      if (lt < 0 || lt >= end) break;
+      const gt = html.indexOf('>', lt + 1);
+      if (gt < 0 || gt >= end) break;
+      if (gt === lt + 1) {
+        from = lt + 1;
+        continue;
+      }
+      const close = AnalyzeRule.nextClosingTagEnd(html, gt + 1, end);
+      // 后面再没有结束标签：更靠后的开始标签也配不上，剩下的原样保留。
+      if (close < 0) break;
+      parts.push(html.substring(pos, lt));
+      pos = close;
+      from = close;
+    }
+    if (parts.length === 0) return start === 0 && end === html.length ? html : html.substring(start, end);
+    parts.push(html.substring(pos, end));
+    return parts.join(' ');
+  }
+
+  /** from 之后最早的“</x…>”（x 不是“>”）的结束位置（“>”之后），范围内没有时返回 -1。 */
+  private static nextClosingTagEnd(html: string, from: number, end: number): number {
+    let at = html.indexOf('</', from);
+    while (at >= 0 && at + 2 < end) {
+      if (html.charCodeAt(at + 2) !== 62) {
+        const gt = html.indexOf('>', at + 3);
+        return gt >= 0 && gt < end ? gt + 1 : -1;
+      }
+      at = html.indexOf('</', at + 1);
+    }
+    return -1;
   }
 
   private extractTextNodes(html: string): string {

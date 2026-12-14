@@ -248,6 +248,8 @@ try {
   // 同一页面多次整页查询时改查开始标签表（PageTagIndex），结果必须与每次重新扫描相同。
   // 1) 基准用例：同一个解析器依次跑全部规则（建表门槛调到 0），与上面每条新建解析器的结果逐条比较。
   const defaultMinLength = AnalyzeRule.rootIndexMinLength;
+  const defaultOwnTextMinLength = AnalyzeRule.ownTextScanMinLength;
+  let ownTextTiming = '';
   // 参照结果一律走正则扫描：建表门槛调到极大，算完恢复。
   const scanning = (fn) => {
     const saved = AnalyzeRule.rootIndexMinLength;
@@ -371,8 +373,17 @@ try {
         }
         const shared = new AnalyzeRule(html, BASE_URL);
         shared.getStringList('div@text');
+        const scanOwnText = () => {
+          AnalyzeRule.ownTextScanMinLength = 0;
+          try {
+            return JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule));
+          } finally {
+            AnalyzeRule.ownTextScanMinLength = defaultOwnTextMinLength;
+          }
+        };
         for (const actual of [scanning(() => JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule))),
-          JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule)), JSON.stringify(shared.getStringList(rule))]) {
+          JSON.stringify(new AnalyzeRule(html, BASE_URL).getStringList(rule)), JSON.stringify(shared.getStringList(rule)),
+          scanOwnText()]) {
           assertions++;
           if (expected !== actual) {
             throw new Error(`文字选择器预筛后结果不同（第 ${round} 轮）：${rule}\n  full:   ${expected}\n  filter: ${actual}`);
@@ -382,6 +393,61 @@ try {
     }
   } finally {
     AnalyzeRule.rootIndexMinLength = defaultMinLength;
+  }
+
+  // 2c) 自身文字的第一步：一遍扫描（scanOwnTextRest）与三个正则逐字相同。随机串专挑尖括号、斜杠、空白和半截标签。
+  {
+    const regexRest = (html) => html.replace(/^<[^>]+>/, '').replace(/<\/[^>]+>\s*$/, '')
+      .replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, ' ');
+    const atoms = ['<', '>', '/', '</', '<>', '</>', 'a', 'b', ' ', '\n', '\u3000', '文', '<b>', '</b>', '<br/>', '< /a>',
+      '<a href="x">', '</a >', '&amp;', '>>', '<<'];
+    let seed = 20261214;
+    const next = (n) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    for (let round = 0; round < 40000; round++) {
+      let html = '';
+      for (let i = next(24); i >= 0; i--) html += atoms[next(atoms.length)];
+      const expected = regexRest(html);
+      const actual = AnalyzeRule.scanOwnTextRest(html);
+      assertions++;
+      if (expected !== actual) {
+        throw new Error(`自身文字一遍扫描与正则不同：${JSON.stringify(html)}\n  regex: ${JSON.stringify(expected)}\n  scan:  ${JSON.stringify(actual)}`);
+      }
+    }
+  }
+
+  // 2d) 文字选择器在大页面上：外层容器整段含这个词，自身文字却没有。结果与逐个 replace 相同，而且不再成倍复制整页。
+  {
+    const rows = Array.from({ length: 20000 }, (_, i) =>
+      `<li class="r"><a href="/b/${i}.html">推荐书名${i}</a><span>作者${i}</span></li>`).join('\n');
+    const page = `<html><body><div class="wrap"><div class="main"><ul>${rows}</ul>` +
+      `<div class="info"><p>作者：<span>甲</span></p><p class="status">连载中</p></div>` +
+      `<ul>${rows}</ul></div></div></body></html>`;
+    const run = (minLength) => {
+      AnalyzeRule.ownTextScanMinLength = minLength;
+      try {
+        const startedAt = performance.now();
+        const values = ['text.连载中@text', 'text.作者：@text', 'text.推荐书名19999@html']
+          .map((rule) => JSON.stringify(new AnalyzeRule(page, BASE_URL).getStringList(rule)));
+        return { values, ms: performance.now() - startedAt };
+      } finally {
+        AnalyzeRule.ownTextScanMinLength = defaultOwnTextMinLength;
+      }
+    };
+    const replaced = run(Number.MAX_SAFE_INTEGER);
+    const scanned = run(defaultOwnTextMinLength);
+    assertions++;
+    if (JSON.stringify(replaced.values) !== JSON.stringify(scanned.values) || scanned.values[0] === '[]') {
+      throw new Error(`大页面文字选择器结果不同：\n  replace: ${replaced.values}\n  scan:    ${scanned.values}`);
+    }
+    assertions++;
+    if (scanned.ms > replaced.ms * 1.2 + 5) {
+      throw new Error(`大页面文字选择器一遍扫描反而变慢：${scanned.ms.toFixed(0)} ms（逐个 replace ${replaced.ms.toFixed(0)} ms）`);
+    }
+    ownTextTiming = `${(page.length / 1048576).toFixed(1)} MB 页面三条文字选择器：逐个 replace ${replaced.ms.toFixed(0)} ms，` +
+      `一遍扫描 ${scanned.ms.toFixed(0)} ms`;
   }
 
   // 3) 大详情页（约 2 MB）一次取十个字段：取值相同，共用开始标签表不能比逐字段扫描慢。
@@ -418,7 +484,7 @@ try {
     throw new Error(`大详情页共用开始标签表反而变慢：${indexed.ms.toFixed(0)} ms（逐字段扫描 ${scanned.ms.toFixed(0)} ms）`);
   }
   const detailTiming = `${(detail.length / 1048576).toFixed(1)} MB 详情页十个字段：逐字段扫描 ${scanned.ms.toFixed(0)} ms，` +
-    `共用开始标签表 ${indexed.ms.toFixed(0)} ms`;
+    `共用开始标签表 ${indexed.ms.toFixed(0)} ms；${ownTextTiming}`;
 
   // HTML 目录取字段耗时（参考值，不做断言）。
   const timings = [];
