@@ -436,14 +436,22 @@ try {
         AnalyzeRule.ownTextScanMinLength = defaultOwnTextMinLength;
       }
     };
-    const replaced = run(Number.MAX_SAFE_INTEGER);
-    const scanned = run(defaultOwnTextMinLength);
+    // 共享 CI 机器上单次计时会被 GC、JIT 抖动带偏：交替各跑三次，取各自最快的一次比较。
+    let replaced = run(Number.MAX_SAFE_INTEGER);
+    let scanned = run(defaultOwnTextMinLength);
+    for (let i = 0; i < 2; i++) {
+      const r = run(Number.MAX_SAFE_INTEGER);
+      if (r.ms < replaced.ms) replaced = r;
+      const s = run(defaultOwnTextMinLength);
+      if (s.ms < scanned.ms) scanned = s;
+    }
     assertions++;
     if (JSON.stringify(replaced.values) !== JSON.stringify(scanned.values) || scanned.values[0] === '[]') {
       throw new Error(`大页面文字选择器结果不同：\n  replace: ${replaced.values}\n  scan:    ${scanned.values}`);
     }
     assertions++;
-    if (scanned.ms > replaced.ms * 1.2 + 5) {
+    // 一遍扫描省的是临时字符串和内存，耗时与逐个 replace 相当即可，只拦明显变慢。
+    if (scanned.ms > replaced.ms * 1.5 + 10) {
       throw new Error(`大页面文字选择器一遍扫描反而变慢：${scanned.ms.toFixed(0)} ms（逐个 replace ${replaced.ms.toFixed(0)} ms）`);
     }
     ownTextTiming = `${(page.length / 1048576).toFixed(1)} MB 页面三条文字选择器：逐个 replace ${replaced.ms.toFixed(0)} ms，` +
