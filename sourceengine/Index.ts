@@ -279,6 +279,9 @@ export {
   LogText
 } from './src/main/ets/utils/LogText';
 export {
+  HtmlEntities, HtmlEntityDecodeOptions
+} from './src/main/ets/utils/HtmlEntities';
+export {
   sleepMs
 } from './src/main/ets/utils/Sleep';
 

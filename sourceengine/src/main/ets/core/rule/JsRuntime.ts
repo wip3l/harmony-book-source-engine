@@ -4,6 +4,7 @@ import { CookieStore } from '../http/CookieStore';
 import { SourceCookieJar } from '../host/SourceEngineHost';
 import { JsonPathEvaluator } from './JsonPathEvaluator';
 import { QuickJsScriptRuntime } from '../script/QuickJsScriptRuntime';
+import { HtmlEntities } from '../../utils/HtmlEntities';
 
 export class JsRuntime {
   /** Upper bound for an expression after variable substitution; see substituteVars. */
@@ -594,13 +595,7 @@ export class JsRuntime {
   }
 
   private htmlDecode(input: string): string {
-    return (input || '')
-      .replace(/&lt;/gi, '<')
-      .replace(/&gt;/gi, '>')
-      .replace(/&quot;/gi, '"')
-      .replace(/&#39;|&apos;/gi, "'")
-      .replace(/&nbsp;/gi, ' ')
-      .replace(/&amp;/gi, '&');
+    return HtmlEntities.decode(input);
   }
 
   private splitTopLevel(expr: string, separators: string[]): string[] {

@@ -9,6 +9,8 @@
  * 本文件不依赖系统 API，可直接在 Node 回归脚本中加载。
  */
 
+import { HtmlEntities } from '../../utils/HtmlEntities';
+
 // 表达式在 JSON 值上求值，类型只有运行时才知道。
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type NativeValue = any;
@@ -664,20 +666,8 @@ function base64Decode(text: string): number[] {
   return bytes;
 }
 
-const HTML_ENTITIES: Record<string, string> = {
-  nbsp: ' ', lt: '<', gt: '>', amp: '&', quot: '"', apos: "'", ldquo: '“', rdquo: '”', lsquo: '‘', rsquo: '’',
-  hellip: '…', mdash: '—', ndash: '–', middot: '·', emsp: ' ', ensp: ' '
-};
-
 function htmlDecode(text: string): string {
-  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (all: string, body: string): string => {
-    if (body[0] === '#') {
-      const code = body[1] === 'x' || body[1] === 'X' ? parseInt(body.substring(2), 16) : parseInt(body.substring(1), 10);
-      return isNaN(code) || code <= 0 || code > 0x10ffff ? all : String.fromCodePoint(code);
-    }
-    const mapped = HTML_ENTITIES[body.toLowerCase()];
-    return mapped === undefined ? all : mapped;
-  });
+  return HtmlEntities.decode(text);
 }
 
 function stripHtml(text: string): string {

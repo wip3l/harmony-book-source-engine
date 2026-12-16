@@ -2,6 +2,7 @@ import { EncodedSourceUrl } from '../book/EncodedSourceUrl';
 import { RuleContext } from './RuleContext';
 import { JsRuntime } from './JsRuntime';
 import { ScriptCompatibility } from './ScriptCompatibility';
+import { HtmlEntities } from '../../utils/HtmlEntities';
 
 export class ScriptEvalResult {
   handled: boolean = false;
@@ -1419,12 +1420,7 @@ export class ScriptEngine {
       .replace(/<p[^>]*>/gi, '\n')
       .replace(/<\/p>/gi, '\n')
       .replace(/<[^>]+>/g, '')
-      .replace(/&nbsp;/g, ' ')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&#39;/g, "'")
-      .replace(/&quot;/g, '"')
+      .replace(/&[#A-Za-z0-9]+;/g, (entity: string): string => HtmlEntities.decode(entity))
       .replace(/\r/g, '')
       .replace(/[ \t]+\n/g, '\n')
       .replace(/\n{3,}/g, '\n\n')

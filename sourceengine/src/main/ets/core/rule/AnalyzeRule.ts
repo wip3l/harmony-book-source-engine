@@ -8,6 +8,7 @@ import { ScriptEngine, ScriptEngineContext } from './ScriptEngine';
 import { BookUrlResolver } from '../book/BookUrlResolver';
 import { RuleExecutionTarget, RuleValue, RuleValueKind } from './RuleValue';
 import { SourceScriptNotice } from '../book/SourceScriptNotice';
+import { HtmlEntities } from '../../utils/HtmlEntities';
 
 const MAX_HTML_PARSE_LENGTH = 4 * 1024 * 1024;
 
@@ -2953,12 +2954,7 @@ export class AnalyzeRule {
       .replace(/<p[^>]*>/gi, '\n')
       .replace(/<\/p>/gi, '\n')
       .replace(/<[^>]+>/g, '')
-      .replace(/&nbsp;/g, ' ')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&#39;/g, "'")
-      .replace(/&quot;/g, '"')
+      .replace(/&[#A-Za-z0-9]+;/g, (entity: string): string => HtmlEntities.decode(entity))
       .replace(/\r/g, '')
       .replace(/[ \t]+\n/g, '\n')
       .replace(/\n{3,}/g, '\n\n')
@@ -3449,11 +3445,7 @@ export class AnalyzeRule {
       .replace(/<\/div>/gi, '\n\n')
       .replace(/<\/li>/gi, '\n')
       .replace(/<[^>]+>/g, '')
-      .replace(/&nbsp;/g, ' ')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
+      .replace(/&[#A-Za-z0-9]+;/g, (entity: string): string => HtmlEntities.decode(entity))
       .replace(/\n{3,}/g, '\n\n')
       .trim();
   }
@@ -3540,15 +3532,7 @@ export class AnalyzeRule {
   }
 
   private decodeHtmlEntities(text: string): string {
-    return text
-      .replace(/&nbsp;/gi, ' ')
-      .replace(/&amp;/gi, '&')
-      .replace(/&lt;/gi, '<')
-      .replace(/&gt;/gi, '>')
-      .replace(/&quot;/gi, '"')
-      .replace(/&#39;|&apos;/gi, "'")
-      .replace(/&#(\d+);/g, (_: string, value: string) => String.fromCharCode(parseInt(value)))
-      .replace(/&#x([0-9a-f]+);/gi, (_: string, value: string) => String.fromCharCode(parseInt(value, 16)));
+    return HtmlEntities.decode(text);
   }
 
   private resolveUrl(url: string): string {

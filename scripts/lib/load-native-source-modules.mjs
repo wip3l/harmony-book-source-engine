@@ -17,6 +17,7 @@ const MODULES = [
   'core/rule/JsonPathEvaluator.ts',
   'core/rule/PageCandidateUrl.ts',
   'core/concurrency/CooperativeScheduler.ts',
+  'utils/HtmlEntities.ts',
   'core/nativesource/NativeExpr.ts',
   'core/nativesource/NativeJsPrelude.ts',
   'core/nativesource/NativeScriptHost.ts',
