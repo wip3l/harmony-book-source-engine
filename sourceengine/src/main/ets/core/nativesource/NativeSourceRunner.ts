@@ -172,6 +172,7 @@ export interface NativeBookRecord {
   intro: string;
   coverUrl: string;
   wordCount: string;
+  rating: string;
   lastChapter: string;
   updateTime: string;
   status: string;
@@ -371,7 +372,7 @@ type StageReuse = '' | 'keep' | 'take';
 
 const MENU_STATIC = 'native:menu:';
 /** 脚本阶段不写 fields 时，按同名键取值的字段。 */
-const BOOK_FIELD_NAMES = ['name', 'author', 'kind', 'intro', 'coverUrl', 'wordCount', 'lastChapter', 'updateTime',
+const BOOK_FIELD_NAMES = ['name', 'author', 'kind', 'rating', 'intro', 'coverUrl', 'wordCount', 'lastChapter', 'updateTime',
   'status', 'bookUrl', 'tocUrl', 'type', 'site', 'authorUrl'];
 const CHAPTER_FIELD_NAMES = ['title', 'url', 'isVip', 'isPay', 'isVolume', 'tag', 'updateTime', 'wordCount', 'type'];
 const STAGE_NAMES: Record<string, string> = {
@@ -2430,6 +2431,7 @@ export class NativeSourceRunner {
       name: (await text('name')),
       author: (await text('author')),
       kind: (await text('kind')),
+      rating: (await text('rating')),
       intro: (await text('intro')),
       coverUrl: this.definition.coverDecode || Object.keys(coverHeaders).length > 0 ?
         SourceCoverUrl.wrap(cover, this.definition.url, coverHeaders) : cover,

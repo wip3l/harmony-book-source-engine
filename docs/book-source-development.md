@@ -558,6 +558,7 @@ span.0:5@text          只有两个数字时表示范围：第 0 到第 4 个
     "coverUrl": "$.cover",
     "intro": "$.intro",
     "wordCount": "= $.words > 10000 ? round($.words / 10000, 1) + '万字' : $.words + '字'",
+    "rating": "$.score",
     "lastChapter": "$.lastChapter",
     "updateTime": "= formatDate($.updateTime)",
     "bookUrl": "{{server}}/book/{{$.id}}"
@@ -585,6 +586,7 @@ span.0:5@text          只有两个数字时表示范围：第 0 到第 4 个
 | `kind` | 分类、标签。求值结果是列表时用逗号连接。参考宿主把它拆成多个标签胶囊显示：去掉 HTML 标签后，按空白、`,`、`，`、`、`、`;`、`；`、`|`、`/`、`·`、`•`、`●`、`:`、`：` 拆开，重复的只留一个；7 位及以上的纯数字（时间戳、内部编号）不显示，`9.4` 这类短数字保留；带“更新”字样的日期时间作为一整段，不会从冒号处拆开。想让“75.8万热度”成为一个标签，中间就不要留空格 |
 | `coverUrl` | 封面地址。需要请求头或解密时见[加密封面](#加密封面-coverdecode) |
 | `intro` | 简介 |
+| `rating` | 书籍评分，按文本传递。接口返回 `{"score":9.5}` 时使用 `"rating": "$.score"`。建议统一为十分制，例如 `9.5`。 |
 | `wordCount` | 字数，按文本原样显示，例如 `'35.2万字'` |
 | `lastChapter` | 最新章节名 |
 | `updateTime` | 更新时间，按文本原样显示 |
@@ -2321,7 +2323,7 @@ function verifyAndCheck(ctx) {
 | `explore.dynamicMenus` | 请求字段、`list`、`title`、`target`（不写 `script` 时四项必填）、`script` |
 | `detail` | 通用字段、`keep`、`fetch` |
 | `toc` | 通用字段、`nextUrl`、`batch`、`reverse`；`list`\*、`fields.title`\*、`fields.url`\* |
-| 书籍 `fields` | `name`、`author`、`kind`、`intro`、`coverUrl`、`wordCount`、`lastChapter`、`updateTime`、`status`、`bookUrl`、`tocUrl`、`type`、`site`、`authorUrl` |
+| 书籍 `fields` | `name`、`author`、`kind`、`rating`、`intro`、`coverUrl`、`wordCount`、`lastChapter`、`updateTime`、`status`、`bookUrl`、`tocUrl`、`type`、`site`、`authorUrl` |
 | 章节 `fields` | `title`、`url`、`isVip`、`isPay`、`isVolume`、`updateTime`、`wordCount`、`tag`、`type` |
 | `content` | 通用字段；`text`、`images`、`audio`、`video`、`videoPage`、`script`（至少一个）；`mediaError`、`mediaHeaders`、`replace`、`nextUrl`、`batch`、`fetch`、`imageDecode`、`links`、`comments`。仅网页播放须使用视频类型，见[视频网页回退](#视频网页回退) |
 | `fetch.名称` | 请求字段、`when` |
@@ -3373,6 +3375,7 @@ ArkWeb 提供真实 ECMAScript 语义，但**不等于完整 Android、Rhino、N
 | `kind` | 否 | 单个书籍元素 | 分类/标签。 |
 | `lastChapter` | 否 | 单个书籍元素 | 最新章节标题。 |
 | `bookUrl` | 是 | 单个书籍元素 | 详情页；空地址的结果会被丢弃。 |
+| `rating` | 否 | 单个书籍元素 | 书籍评分，例如 `$.score`。列表提供评分时，宿主可在进入详情页时直接展示。 |
 | `wordCount` | 否 | 单个书籍元素 | 搜索结果字数；常规搜索链会解析并写入结果，精简校验模式会省略该展示字段。 |
 | `status` | 否 | 单个书籍元素 | 书籍状态/连载状态文本。 |
 | `updateTime` | 否 | 单个书籍元素 | 书籍更新时间文本；写入搜索结果，并可在详情和书架中显示。 |
@@ -3381,7 +3384,7 @@ ArkWeb 提供真实 ECMAScript 语义，但**不等于完整 Android、Rhino、N
 
 ### 发现规则 `ruleExplore`
 
-至少需要：`exploreUrl`、`bookList`、`name`、`bookUrl`。字段语义与搜索相同。发现链会读取 `wordCount`、`status` 和 `updateTime`，并按“来源 + 详情 URL”去重。
+发现规则至少需要 `exploreUrl`、`bookList`、`name`、`bookUrl`。字段语义与搜索相同。发现链会读取 `rating`、`wordCount`、`status` 和 `updateTime`，并按“来源 + 详情 URL”去重。
 
 搜索/发现通用卡片显示书名、作者、状态/分类标签、字数、最新章节、更新时间、来源和封面。详情页会再次请求 `ruleBookInfo`，用详情结果补全列表缺失字段。如果 `.author@text` 同时命中“作者、字数、阅读量”等多个同 class 节点，解析器会用换行连接它们，卡片看起来像是在显示三个独立字段，实际它们都属于 `author`。语义正确的书源应尽量分别提取作者和字数；若为兼容现有卡片而有意把多行元数据放进 `author`，必须先把 `renderCount(...)` 一类脚本文本转换为最终可读值，并接受作者聚合、书籍匹配和入架元数据可能受到影响的代价。
 
@@ -3401,6 +3404,7 @@ ArkWeb 提供真实 ECMAScript 语义，但**不等于完整 Android、Rhino、N
 | `coverUrl` | 补充封面。当前逻辑优先保留列表页已有封面。 |
 | `intro` | 更新简介，经过字段清理后择优保留。 |
 | `kind` | 更新分类。 |
+| `rating` | 更新评分。详情结果为空时沿用列表评分。仅详情接口提供评分时，宿主在详情返回后即可展示。 |
 | `status` | 更新连载/完结等状态；作为独立字段保存，不要求混入 `kind`。旧书源若仍将状态写在 `kind` 中，仍会按分类标签兼容显示。 |
 | `lastChapter` | 更新最新章节。 |
 | `wordCount` | 更新字数。 |
@@ -3416,6 +3420,7 @@ ArkWeb 提供真实 ECMAScript 语义，但**不等于完整 Android、Rhino、N
 | `name` | `Book.name` / `SearchBook.name` | 显示 | 更新 | 显示 |
 | `author` | `author` | 显示 | 更新 | 显示 |
 | `kind` | `kind` | 分类标签 | 更新 | 分类标签 |
+| `rating` | `rating` | 列表评分 | 详情评分优先 | 由宿主决定展示方式 |
 | `status` | `status` | 状态标签 | 更新 | 状态标签 |
 | `wordCount` | `wordCount` | 元数据行 | 标签/元数据 | 可用于详情 |
 | `lastChapter` | `latestChapterTitle` | 最新章节元数据 | 最新章节区块 | 书架最新章节 |
