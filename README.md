@@ -94,6 +94,8 @@ DEVECO_HOME="/c/Program Files/Huawei/DevEco Studio" node scripts/web-book-fetch-
 | `native-comment-page-check` | 原生内联评论页：点击后才取数、字段校验、冷热上下文、过期操作、回退、取消、UTF-8 上限与安全注入 |
 | `native-script-check` | 后台脚本：阶段返回值、请求与状态、登录和界面交互、动态选项、预算与取消 |
 | `analyze-rule-check` | 兼容书源选择器与属性提取，结果与 `scripts/fixtures/analyze-rule-golden.json` 比对，并打印取字段耗时 |
+| `native-field-table-check` / `rule-batch-table-check` | 列表页整页取字段：原生格式与兼容格式书源的字段混用、备选与替换、条目数不符时回退、影子对比 |
+| `json-plain-path-check` | 纯点号 JSONPath 直接取值，与完整规则流程的结果一致 |
 | `source-cover-check` | 封面解密参数校验、图片嗅探与解密 |
 | `image-strip-check` | 图片条带重排 `image.reorderStrips`：余数分片、排列、行填充、尺寸与动图处理、参数校验与资源释放 |
 | `source-image-options-check` | 图片解密选项：`ivPrefixBytes` 与 `keyEncoding` 校验、图片字节脚本声明、分类菜单的 `list`/`fields` 覆盖、`book.url` 误用提示、目录首页地址优先级与 `coverHeaders` |
@@ -118,4 +120,4 @@ node scripts/image-binary-probe.mjs <OpenHarmony native SDK 路径> <hdc 路径>
 
 LICENSE 末尾附有一条 GPL-3.0 第 7 条附加许可（Harmony Book AI Engine 链接例外 1.0）：允许本项目与 Harmony Book AI Engine 链接并一起分发，AI 引擎部分不受 GPL 约束。这条例外只针对 Harmony Book AI Engine，不适用于其他库或程序；本项目其余部分仍完全按 GPL-3.0 授权。
 
-第三方组件（ohos_quickjs、QuickJS、部分 Huawei N-API 封装代码）分别遵循 MIT 与 Apache-2.0 许可，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
+第三方组件（ohos_quickjs、QuickJS、lexbor、部分 Huawei N-API 封装代码）分别遵循 MIT 与 Apache-2.0 许可，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。

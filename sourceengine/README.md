@@ -100,6 +100,14 @@ node scripts/neutral-source-engine-check.mjs
 
 改动 `AnalyzeRule`（选择器、属性提取、旧式写法）后再运行 `node --experimental-strip-types scripts/analyze-rule-check.mjs`。它用 `scripts/lib/load-analyze-rule.mjs` 把 AnalyzeRule 及其依赖加载进 Node（系统模块换成空桩，脚本会自动加上 `--experimental-transform-types` 重跑），把一组页面 × 规则的结果与 `scripts/fixtures/analyze-rule-golden.json` 比对，并打印 HTML 目录取字段的参考耗时。确认是有意改变选择器行为时，加 `--update` 重写基准。
 
+## 可选的列表页整页取字段
+
+`HtmlTable.enabled` 默认 `false`。宿主设为 `true` 后，网页目录、搜索、发现列表的纯选择器字段由原生模块 `libhtmlquery.so`（C++ 与 lexbor，随本包用 CMake 编译 `arm64-v8a`、`x86_64`）整页一次取完，其余字段仍逐条目求值；原生一侧不接手、条目数对不上或出错时自动回到原路径。支持的写法和结果差异见[列表页整页取字段](../docs/book-source-development.md#列表页整页取字段)。
+
+- 原生书源由 `NativeSourceRunner` 自动使用。兼容书源由宿主调度，要在 `RuleBatchExecutionRequest` 里填 `listContent`（整页 HTML）、`listRule`（取出条目的列表规则）；`contents` 只取了前面一部分条目时，再填 `listTotal`（列表规则命中的总条数）。条目由脚本产出时不要填。
+- `HtmlTable.shadow` 为 `true` 且 `enabled` 为 `false` 时只做对比：结果仍用原路径的，每页列表的差异经 `HtmlTable.onShadowReport` 交给宿主，用来在打开之前找出受影响的规则。它会多解析一遍，只适合调试包。
+- 这两个开关是本线程的静态变量，在 TaskPool 或 Worker 里执行规则时要在那个线程里另设。
+
 ## 可选的后台纯解析与定义缓存
 
 `SourceEngineHostAdapter.nativeParsing(input, source)` 是可信宿主的后台解析端口，输入输出均为 JSON 字符串。当前仅对宿主通过 `setReaderImagesDeferred(source, true)` 标记的阅读请求启用；未接入时保持原有行为，下载调用不受影响。书源 JSON、规则语法和导入格式不变，不需要重新编写或迁移书源。
