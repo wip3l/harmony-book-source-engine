@@ -35,6 +35,14 @@ export class RuleBatchExecutionRequest {
   /** Preferred typed input. contents remains available for legacy call sites and display fallbacks. */
   typedContents: RuleValue[] = [];
   contents: string[] = [];
+  /**
+   * 条目是用 listRule 从 listContent（整页 HTML）里取出来的时填这三项：纯选择器的字段可以整页一次取完
+   * （见 RuleExecutionService.listTableHost）。listTotal 是列表规则命中的条数，contents 只取了前面一部分时
+   * 两者不同；不填按 contents 的条数算。
+   */
+  listContent: string = '';
+  listRule: string = '';
+  listTotal: number = 0;
   baseUrl: string = '';
   fields: RuleFieldRequest[] = [];
   contextValues: Record<string, string> = {};

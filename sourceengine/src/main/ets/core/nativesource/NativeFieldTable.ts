@@ -41,6 +41,8 @@ interface FieldPlan {
   processor: string;
   /** 规则原文，影子对比报告用。 */
   rule: string;
+  /** 只要第一个非空的命中（地址字段），不把多个命中用换行连起来。 */
+  first: boolean;
 }
 
 /** 多个命中之间的分隔符：带替换后缀的列让原生一侧用它分隔，这里逐个值替换后再用换行拼接。 */
@@ -83,9 +85,12 @@ export class NativeFieldTable {
   /**
    * names 是这类列表会读的全部字段名。列表规则不是纯选择器、内容不是 HTML、没有一个字段能走表，
    * 或者原生一侧不接手时返回 null。
+   * firstOnly 不为 null 表示兼容格式书源：规则原样使用（不去首尾空白，替换内容末尾的空格有意义），
+   * 其中列出的字段只取第一个非空的命中（地址字段）。
    */
   static build(host: NativeFieldTableHost, content: NativeValue, listRule: NativeValue,
-    fields: Record<string, NativeValue>, names: string[], baseUrl: string): NativeFieldTable | null {
+    fields: Record<string, NativeValue>, names: string[], baseUrl: string,
+    firstOnly: string[] | null = null): NativeFieldTable | null {
     if (!host.selectTable || !host.tableSupports || typeof content !== 'string' || !/^\s*</.test(content)) return null;
     const list = typeof listRule === 'string' ? listRule.trim() : '';
     if (!list || !NativeFieldTable.plainSelector(list)) return null;
@@ -96,10 +101,12 @@ export class NativeFieldTable {
     for (const name of names) {
       const spec = fields[name];
       if (spec === undefined || spec === null || spec === '') {
-        plans.set(name, { columns: [], processor: '', rule: '' });
+        plans.set(name, { columns: [], processor: '', rule: '', first: false });
         continue;
       }
-      const plan = typeof spec === 'string' ? NativeFieldTable.plan(host, spec.trim(), columns) : null;
+      const plan = typeof spec === 'string' ?
+        NativeFieldTable.plan(host, firstOnly ? spec : spec.trim(), columns, firstOnly !== null,
+          firstOnly !== null && firstOnly.indexOf(name) >= 0) : null;
       if (plan === null) {
         partial = true;
         continue;
@@ -123,12 +130,18 @@ export class NativeFieldTable {
     const base = row * this.width;
     for (let i = 0; i < plan.columns.length; i++) {
       let value = this.cells[base + plan.columns[i]];
-      if (plan.processor && value) {
+      if ((plan.processor || plan.first) && value) {
         const parts: string[] = [];
         for (const part of value.split(VALUE_SEPARATOR)) {
-          // 规则以 ## 起头时 AnalyzeRule 直接对内容做替换，与 selector##… 对每个命中做的处理是同一段代码。
-          const replaced = this.host.select(part, plan.processor, this.baseUrl, false);
-          if (replaced.length > 0 && replaced[0]) parts.push(replaced[0]);
+          let text = part;
+          if (plan.processor) {
+            // 规则以 ## 起头时 AnalyzeRule 直接对内容做替换，与 selector##… 对每个命中做的处理是同一段代码。
+            const replaced = this.host.select(part, plan.processor, this.baseUrl, false);
+            text = replaced.length > 0 ? replaced[0] : '';
+          }
+          if (!text) continue;
+          parts.push(text);
+          if (plan.first) break;
         }
         value = parts.join('\n');
       }
@@ -138,12 +151,16 @@ export class NativeFieldTable {
     return '';
   }
 
-  /** 影子对比：原路径在第 row 条上取到的 name 字段与表里的比一比。不在表里的字段不比。 */
-  compare(row: number, name: string, original: NativeValue): void {
+  /**
+   * 影子对比：原路径在第 row 条上取到的 name 字段与表里的比一比。不在表里的字段不比。
+   * 原路径的值经过了后处理（如补全地址）时，用 finish 给表里的值做同样的处理再比。
+   */
+  compare(row: number, name: string, original: NativeValue, finish?: (value: string) => string): void {
     if (!this.plans.has(name) || row >= this.rows) return;
     this.compared++;
     const want = (typeof original === 'string' ? original : NativeExpr.toText(original)).trim();
-    const got = this.value(row, name).trim();
+    const raw = this.value(row, name);
+    const got = (finish ? finish(raw) : raw).trim();
     if (want === got) return;
     const known = this.differences.get(name);
     if (known) {
@@ -172,7 +189,8 @@ export class NativeFieldTable {
   }
 
   /** 把一条字段规则拆成备选与替换后缀，登记要取的列；有一个备选不能走表时返回 null（已登记的列不回收，多取一列无妨）。 */
-  private static plan(host: NativeFieldTableHost, rule: string, columns: string[]): FieldPlan | null {
+  private static plan(host: NativeFieldTableHost, rule: string, columns: string[], compatible: boolean,
+    first: boolean): FieldPlan | null {
     // 模板、变量读写、脚本后缀、&& %% 组合不管出现在哪一段都交给原路径。
     if (/\{\{|&&|%%|<js>|js\s*:|java\.|@(?:get|put):/i.test(rule)) return null;
     // 与 AnalyzeRule 一样在第一个 ## 处切开：前面是取值，后面是替换（替换里的 | 和 {n} 是正则，不参与下面的判断）。
@@ -180,6 +198,8 @@ export class NativeFieldTable {
     const processor = cut < 0 ? '' : rule.substring(cut);
     const extraction = cut < 0 ? rule : rule.substring(0, cut);
     if (!NativeFieldTable.plainSelector(extraction)) return null;
+    // 兼容格式里备选和替换写在一起时，替换归哪一段与原生格式不同，交给原路径。
+    if (compatible && processor && extraction.indexOf('||') >= 0) return null;
     const alternatives: string[] = [];
     for (const alternative of extraction.split('||')) {
       const text = alternative.trim();
@@ -190,9 +210,9 @@ export class NativeFieldTable {
       if (!host.tableSupports!(text)) return null;
       alternatives.push(text);
     }
-    const plan: FieldPlan = { columns: [], processor: processor, rule: rule };
+    const plan: FieldPlan = { columns: [], processor: processor, rule: rule, first: first };
     for (const text of alternatives) {
-      const column = (processor ? VALUE_SEPARATOR : '') + text;
+      const column = (processor || first ? VALUE_SEPARATOR : '') + text;
       let index = columns.indexOf(column);
       if (index < 0) {
         index = columns.length;

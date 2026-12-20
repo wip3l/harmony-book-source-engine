@@ -2,6 +2,8 @@
 import nativeHtmlQuery from 'libhtmlquery.so';
 
 import type { NativeTableShadowReport } from '../nativesource/NativeFieldTable';
+import { AnalyzeRule } from './AnalyzeRule';
+import { RuleExecutionService } from './RuleExecutionService';
 
 interface HtmlQueryNativeApi {
   table(html: string, listRule: string, fields: string[]): string[] | undefined;
@@ -54,3 +56,18 @@ export class HtmlTable {
     }
   }
 }
+
+// 兼容书源的批量取字段也走这条通道。替换后缀按兼容书源的语义（不串联）逐个值处理。
+RuleExecutionService.listTableHost = {
+  selectTable: (content: string, listRule: string, fieldRules: string[]): string[] | null =>
+    HtmlTable.rows(content, listRule, fieldRules),
+  tableSupports: (fieldRule: string): boolean => HtmlTable.supports(fieldRule),
+  tableShadow: (): boolean => HtmlTable.shadow && !HtmlTable.enabled,
+  tableShadowReport: (report: NativeTableShadowReport): void => {
+    if (HtmlTable.onShadowReport) HtmlTable.onShadowReport(report);
+  },
+  select: (content: string, rule: string, baseUrl: string, list: boolean): string[] => {
+    const value = new AnalyzeRule(content, baseUrl).analyzeFirst(rule);
+    return value ? [value] : [];
+  }
+};

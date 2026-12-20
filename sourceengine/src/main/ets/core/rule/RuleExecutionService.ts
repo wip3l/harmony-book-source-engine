@@ -7,6 +7,9 @@ import { AnalyzeRule } from './AnalyzeRule';
 import { RuleContext } from './RuleContext';
 import { RuleBatchExecutionRequest, RuleBatchExecutionResult, RuleFieldRequest } from './RuleExecutionModels';
 import { RuleValue, RuleValueKind } from './RuleValue';
+import { NativeFieldTable } from '../nativesource/NativeFieldTable';
+import type { NativeFieldTableHost } from '../nativesource/NativeFieldTable';
+import type { NativeValue } from '../nativesource/NativeExpr';
 import { BookSourceDebugRuleTrace } from '../book/BookSourceDebugModels';
 
 /**
@@ -42,6 +45,42 @@ export class RuleExecutionService {
     this.cancelledOwners.delete(ownerId);
     delete this.activeTokens[ownerId];
     BookSourceStageWebRuntime.get().clearOwner(ownerId);
+  }
+
+  /**
+   * 列表页整页取字段的通道（HtmlTable 加载时装上；没装就全走逐条目解析）。请求带了整页内容和列表规则时，
+   * 纯选择器的字段从这里一次取完，其余字段照旧。
+   */
+  static listTableHost: NativeFieldTableHost | null = null;
+
+  /** 这一批里能整页取完的字段；不适用（没开、调试中、不是网页列表、条数对不上）时为 null。 */
+  private listTable(request: RuleBatchExecutionRequest, itemCount: number,
+    fullJsValues: Record<string, string[]>): NativeFieldTable | null {
+    const host = RuleExecutionService.listTableHost;
+    // 调试时执行明细要逐条规则统计，不走表。
+    if (!host || request.debugContext || !request.listContent || !request.listRule || itemCount === 0) return null;
+    // 列表规则带组合（&& || %%）、替换、脚本、倒序（开头的 - +）时条目不是一条选择器的直接命中，不走表。
+    if (/&&|\|\||%%|##|<js>|@js:|\{\{|@put:|@get:|^\s*[-+]/i.test(request.listRule)) return null;
+    const names: string[] = [];
+    const firstOnly: string[] = [];
+    const rules: Record<string, NativeValue> = {};
+    for (const field of request.fields) {
+      if (field.listResult || fullJsValues[field.name] !== undefined) continue;
+      names.push(field.name);
+      rules[field.name] = field.rule || '';
+      // 地址字段只取第一个命中，其余字段把所有命中用换行连起来（与 getString(rule, isUrl) 相同）。
+      if (field.resolveUrl && !field.joinMatches) firstOnly.push(field.name);
+    }
+    const table = NativeFieldTable.build(host, request.listContent, request.listRule, rules, names,
+      request.baseUrl, firstOnly);
+    if (!table) return null;
+    // 两边条目数对不上（不规范的页面两种解析结果不同）时不混用。
+    const total = request.listTotal > 0 ? request.listTotal : itemCount;
+    if (table.rows !== total) {
+      table.report(request.source.bookSourceUrl, request.stage, total);
+      return null;
+    }
+    return table;
   }
 
   async executeBatch(request: RuleBatchExecutionRequest): Promise<RuleBatchExecutionResult> {
@@ -120,6 +159,11 @@ export class RuleExecutionService {
         this.throwIfDeadlineExceeded(deadlineAt, request.stage);
       }
 
+      const table = this.listTable(request, itemCount, fullJsValues);
+      // 影子对比时结果全用逐条目解析的，表里的值只拿来比。
+      const liveTable = table !== null && !table.shadow ? table : null;
+      const shadowTable = table !== null && table.shadow ? table : null;
+      const resolveTableUrl = (value: string): string => BookUrlResolver.resolve(value, request.baseUrl);
       let lastFrameYieldAt = Date.now();
       // Every item is seeded with the same context, and most rules never write to it. Re-serializing it per item
       // multiplied one large variable (a stored page, a long book variable) by the item count: a several-thousand
@@ -161,6 +205,9 @@ this.seedSourceVariables(analyzer.getContext(), request.source, request.contextV
           if (jsValues !== undefined) {
             const value = itemIndex < jsValues.length ? jsValues[itemIndex] : '';
             itemValues[field.name] = field.resolveUrl ? BookUrlResolver.resolve(value, request.baseUrl) : value;
+          } else if (liveTable !== null && liveTable.has(field.name)) {
+            const value = liveTable.value(itemIndex, field.name);
+            itemValues[field.name] = field.resolveUrl && !field.joinMatches ? resolveTableUrl(value) : value;
           } else {
             const fieldStartedAt = Date.now();
             if (field.listResult) {
@@ -170,6 +217,10 @@ this.seedSourceVariables(analyzer.getContext(), request.source, request.contextV
             } else {
               itemValues[field.name] = field.resolveUrl ? analyzer.getString(field.rule, true) :
                 analyzer.analyzeFirst(field.rule);
+            }
+            if (shadowTable !== null) {
+              shadowTable.compare(itemIndex, field.name, itemValues[field.name],
+                field.resolveUrl && !field.joinMatches ? resolveTableUrl : undefined);
             }
             const fieldElapsedMs = Date.now() - fieldStartedAt;
             if (fieldElapsedMs >= CooperativeScheduler.SLOW_OPERATION_MS) {
@@ -194,6 +245,10 @@ this.seedSourceVariables(analyzer.getContext(), request.source, request.contextV
           previousJson = JSON.stringify(record);
         }
         result.contextValues.push(previousJson);
+      }
+      if (shadowTable !== null) {
+        shadowTable.report(request.source.bookSourceUrl, request.stage,
+          request.listTotal > 0 ? request.listTotal : itemCount);
       }
       if (request.debugContext) {
         for (const field of request.fields) {
