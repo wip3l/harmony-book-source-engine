@@ -8,6 +8,7 @@
   "repository": "https://github.com/wip3l/harmony-book-source-engine.git",
   "license": "GPL-3.0",
   "dependencies": {
-    "@devzeng/quickjs": "file:../quickjs"
+    "@devzeng/quickjs": "file:../quickjs",
+    "libhtmlquery.so": "file:./src/main/cpp/types/libhtmlquery"
   }
 }

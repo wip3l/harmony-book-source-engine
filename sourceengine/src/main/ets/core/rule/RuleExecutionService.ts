@@ -6,7 +6,7 @@ import { CooperativeCancellationToken, CooperativeScheduler, CooperativeTimeSlic
 import { AnalyzeRule } from './AnalyzeRule';
 import { RuleContext } from './RuleContext';
 import { RuleBatchExecutionRequest, RuleBatchExecutionResult, RuleFieldRequest } from './RuleExecutionModels';
-import { RuleValue } from './RuleValue';
+import { RuleValue, RuleValueKind } from './RuleValue';
 import { BookSourceDebugRuleTrace } from '../book/BookSourceDebugModels';
 
 /**
@@ -138,10 +138,13 @@ export class RuleExecutionService {
           result.yieldedCount++;
           token.throwIfCancelled();
         }
-        if (await slice.checkpoint(token)) result.yieldedCount++;
+        if (slice.due() && await slice.checkpoint(token)) result.yieldedCount++;
         this.throwIfDeadlineExceeded(deadlineAt, request.stage);
-        const content = this.itemText(request, itemIndex);
+        const item = this.itemValue(request, itemIndex);
+        const content = item.asString();
         const analyzer = new AnalyzeRule(content, request.baseUrl).setNoticeScope(request.stage, request.source.bookSourceName);
+        // 条目本来就是解析好的 JSON 对象（接口返回的列表）时交给解析器，纯 JSONPath 字段不用再解析。
+        if (item.kind === RuleValueKind.JSON) analyzer.setJsonRoot(item.runtimeValue());
 this.seedSourceVariables(analyzer.getContext(), request.source, request.contextValues);
         this.applySourceJsVars(analyzer, request.source, request.contextValues);
         const scriptVars = scriptItemVars[itemIndex];
@@ -168,15 +171,18 @@ this.seedSourceVariables(analyzer.getContext(), request.source, request.contextV
               itemValues[field.name] = field.resolveUrl ? analyzer.getString(field.rule, true) :
                 analyzer.analyzeFirst(field.rule);
             }
-            CooperativeScheduler.reportSynchronousOperation(`rule/${request.stage}/${field.name}`,
-              Date.now() - fieldStartedAt, `input=${content.length}`);
+            const fieldElapsedMs = Date.now() - fieldStartedAt;
+            if (fieldElapsedMs >= CooperativeScheduler.SLOW_OPERATION_MS) {
+              CooperativeScheduler.reportSynchronousOperation(`rule/${request.stage}/${field.name}`,
+                fieldElapsedMs, `input=${content.length}`);
+            }
           }
           const extractedValue = itemValues[field.name] || '';
           if (extractedValue && extractedValue !== '[]' && extractedValue !== '{}') {
             fieldMatchedCount[field.name] = (fieldMatchedCount[field.name] || 0) + 1;
             if (!fieldFirstValue[field.name]) fieldFirstValue[field.name] = extractedValue;
           }
-          if (await slice.checkpoint(token)) result.yieldedCount++;
+          if (slice.due() && await slice.checkpoint(token)) result.yieldedCount++;
           this.throwIfDeadlineExceeded(deadlineAt, request.stage);
         }
         result.values.push(itemValues);

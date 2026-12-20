@@ -39,6 +39,11 @@ export class CooperativeTimeSlice {
     return Math.max(0, Date.now() - this.sliceStartedAt);
   }
 
+  /** 这一片的时间用完了没有。循环里先问这个再 await checkpoint：方舟上每次 await 都有开销，几千条 × 几个字段时加起来很可观。 */
+  due(): boolean {
+    return this.elapsedMs() >= this.budgetMs;
+  }
+
   async checkpoint(token: CooperativeCancellationToken | null = null,
     force: boolean = false): Promise<boolean> {
     if (token) token.throwIfCancelled();

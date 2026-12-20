@@ -415,6 +415,15 @@ export class AnalyzeRule {
   /** 算“自身文字”时，这么长以上的元素走 scanOwnTextRest，不再逐个 replace。测试调成 0 全走扫描。 */
   static ownTextScanMinLength: number = 4096;
   private rootTags: PageTagIndex | null = null;
+  /**
+   * 纯点号 JSONPath（`$.title`、`$.data.name`）直接在解析好的对象上取值，见 plainJsonValue。
+   * 接口返回的目录、搜索结果几乎每个字段都是这种写法；走完整的规则流程时一次取值要过十几道正则和几种
+   * 选择器的试探，方舟上每次约 0.13 ms，一千五百章三个字段就是 600 ms。测试可以关掉来和完整流程对比。
+   */
+  static plainJsonPathFast: boolean = true;
+  private static plainJsonPaths: Map<string, string[] | null> = new Map();
+  private jsonRoot: Object | null = null;
+  private jsonRootReady: boolean = false;
 
   constructor(content: string = '', baseUrl: string = '', ctx?: RuleContext) {
     this.content = content;
@@ -446,7 +455,56 @@ export class AnalyzeRule {
   setContent(c: string): AnalyzeRule {
     this.content = c;
     this.rootTags = null;
+    this.jsonRoot = null;
+    this.jsonRootReady = false;
     return this;
+  }
+
+  /** 内容是 JSON 对象且调用方手上已有解析好的那一份时交进来，省掉再解析一遍。必须与 content 是同一份数据。 */
+  setJsonRoot(root: Object): AnalyzeRule {
+    if (root !== null && typeof root === 'object' && !Array.isArray(root)) {
+      this.jsonRoot = root;
+      this.jsonRootReady = true;
+    }
+    return this;
+  }
+
+  /**
+   * 规则是纯点号 JSONPath、内容是 JSON 对象、取到的是字符串/数字/布尔时直接给出结果；其余情况（写法复杂、
+   * 键不存在、中途遇到数组、取到对象或 null）返回 null，交回完整流程，结果与完整流程一致。
+   */
+  private plainJsonValue(rule: string): string | null {
+    if (!AnalyzeRule.plainJsonPathFast || rule.charCodeAt(0) !== 36) return null;
+    let keys = AnalyzeRule.plainJsonPaths.get(rule);
+    if (keys === undefined) {
+      keys = /^\$(?:\.[A-Za-z_][A-Za-z0-9_]*)+$/.test(rule) ? rule.substring(2).split('.') : null;
+      if (AnalyzeRule.plainJsonPaths.size >= 1024) AnalyzeRule.plainJsonPaths.clear();
+      AnalyzeRule.plainJsonPaths.set(rule, keys);
+    }
+    if (keys === null) return null;
+    if (!this.jsonRootReady) {
+      this.jsonRootReady = true;
+      this.jsonRoot = null;
+      if (this.content && this.content.charCodeAt(0) === 123) {
+        try {
+          const parsed = JSON.parse(this.content) as Object;
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) this.jsonRoot = parsed;
+        } catch (_) {
+          this.jsonRoot = null;
+        }
+      }
+    }
+    let current: Object | null = this.jsonRoot;
+    for (const key of keys) {
+      if (current === null || typeof current !== 'object' || Array.isArray(current) ||
+        !Object.prototype.hasOwnProperty.call(current, key)) {
+        return null;
+      }
+      current = (current as Record<string, Object | null>)[key];
+    }
+    if (typeof current === 'string') return current;
+    if (typeof current === 'number' || typeof current === 'boolean') return JSON.stringify(current);
+    return null;
   }
   /** 原生书源的选择器调用：`##` 可以串联多对替换。 */
   enableChainedReplacements(): AnalyzeRule { this.chainReplacements = true; return this; }
@@ -783,6 +841,8 @@ export class AnalyzeRule {
 
   analyzeFirst(rule: string, joinMatches: boolean = true): string {
     if (!rule) return '';
+    const plain = this.plainJsonValue(rule);
+    if (plain !== null) return plain;
     const originalRule = rule;
     const pureJs = rule.match(/^\s*<js>([\s\S]*?)<\/js>\s*$/i);
     if (pureJs) {

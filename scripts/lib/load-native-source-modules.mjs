@@ -24,6 +24,7 @@ const MODULES = [
   'core/nativesource/NativeSourceInteraction.ts',
   'core/nativesource/NativeSourceSpec.ts',
   'core/nativesource/NativePureRule.ts',
+  'core/nativesource/NativeFieldTable.ts',
   'core/book/ReaderActionMarker.ts',
   'core/nativesource/NativeSourceRunner.ts',
   'core/nativesource/NativeCommentPage.ts',

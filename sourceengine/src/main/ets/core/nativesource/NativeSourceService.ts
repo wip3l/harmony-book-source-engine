@@ -47,6 +47,8 @@ import { util } from '@kit.ArkTS';
 import { MAX_BINARY_RESPONSE_BYTES } from './NativeScriptHost';
 import { SourceEngineHost } from '../host/SourceEngineHost';
 import { NativePureRule } from './NativePureRule';
+import { HtmlTable } from '../rule/HtmlTable';
+import type { NativeTableShadowReport } from './NativeFieldTable';
 
 export interface NativeFilterGroup {
   title: string;
@@ -388,6 +390,22 @@ class NativeHost implements NativeRunnerHost {
     } catch (e) {
     }
     return HttpClient.DEFAULT_USER_AGENT;
+  }
+
+  selectTable(content: string, listRule: string, fieldRules: string[]): string[] | null {
+    return HtmlTable.rows(content, listRule, fieldRules);
+  }
+
+  tableSupports(fieldRule: string): boolean {
+    return HtmlTable.supports(fieldRule);
+  }
+
+  tableShadow(): boolean {
+    return HtmlTable.shadow && !HtmlTable.enabled;
+  }
+
+  tableShadowReport(report: NativeTableShadowReport): void {
+    if (HtmlTable.onShadowReport) HtmlTable.onShadowReport(report);
   }
 
   selectItems(content: string, rule: string, baseUrl: string): NativeValue[] {

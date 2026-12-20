@@ -1,5 +1,14 @@
 {
   "apiType": "stageMode",
+  "buildOption": {
+    "externalNativeOptions": {
+      "path": "./src/main/cpp/CMakeLists.txt",
+      "abiFilters": [
+        "arm64-v8a",
+        "x86_64"
+      ]
+    }
+  },
   "buildOptionSet": [
     {
       "name": "release",
@@ -14,6 +23,11 @@
           "consumerFiles": [
             "./consumer-rules.txt"
           ]
+        }
+      },
+      "nativeLib": {
+        "debugSymbol": {
+          "strip": true
         }
       }
     }

@@ -12,6 +12,8 @@ import { NativeExpr, NativeExprError, NativeScope } from './NativeExpr';
 import { SourceCoverUrl } from './SourceCoverUrl';
 import { PageCandidateUrl } from '../rule/PageCandidateUrl';
 import { NativePureRule } from './NativePureRule';
+import { NativeFieldTable } from './NativeFieldTable';
+import type { NativeTableShadowReport } from './NativeFieldTable';
 import { NativeJsPrelude } from './NativeJsPrelude';
 import { NativeCommentPage } from './NativeCommentPage';
 import { ReaderActionHot, ReaderActionMarker } from '../book/ReaderActionMarker';
@@ -128,6 +130,15 @@ export interface NativeRunnerHost extends NativeExprHost {
   cachePut?(key: string, value: NativeValue, ttlSeconds: number): void;
   /** 按列表规则取出元素：JSON 元素返回对象，HTML 元素返回外层 HTML 文本。 */
   selectItems(content: string, rule: string, baseUrl: string): NativeValue[];
+  /**
+   * 列表页一次取完所有条目的字段（见 HtmlTable）。返回按行排列的单元格；宿主没开、规则不在接管范围内时返回 null。
+   */
+  selectTable?(content: string, listRule: string, fieldRules: string[]): string[] | null;
+  /** 字段规则的写法 selectTable 接不接管（只看写法）。 */
+  tableSupports?(fieldRule: string): boolean;
+  /** 影子对比（见 NativeFieldTable）：结果仍用原路径的，取表只拿来比较。 */
+  tableShadow?(): boolean;
+  tableShadowReport?(report: NativeTableShadowReport): void;
   /** 书源 js 字段的执行器；不提供时调用 JS 函数会报“不支持”。 */
   scriptLibrary?(code: string): NativeScriptLibrary;
   evaluateExpression?(code: string, library: string, expression: string, scope: Record<string, NativeValue>,
@@ -395,6 +406,11 @@ const MAX_KEPT_PAGES = 4;
 const MAX_CONTENT_PAGES = 200;
 const MAX_CONTENT_CHARS = 8 * 1024 * 1024;
 const MAX_LIST_ITEMS = 20000;
+/** 目录条目会读的字段，取表时一次取完（见 NativeFieldTable）。 */
+const TOC_TABLE_FIELDS: string[] = ['title', 'isVolume', 'url', 'isVip', 'isPay', 'tag', 'updateTime', 'wordCount', 'type'];
+/** 搜索、发现的书籍条目会读的字段。 */
+const BOOK_TABLE_FIELDS: string[] = ['name', 'author', 'kind', 'rating', 'intro', 'coverUrl', 'wordCount', 'lastChapter',
+  'updateTime', 'status', 'bookUrl', 'tocUrl', 'type', 'site', 'authorUrl'];
 const DEFAULT_COMMENT_BUBBLES = 300;
 const MAX_COMMENT_BUBBLES = 300;
 
@@ -956,37 +972,77 @@ export class NativeSourceRunner {
   /** 把一页目录的章节追加到 chapters；到达条数上限或已取消时返回 true。 */
   private async appendTocPage(stage: NativeTocSpec, loaded: StagePage, chapters: NativeChapterRecord[],
     limit: number, pacer: UiPacer): Promise<boolean> {
+    // 纯选择器的字段整页一次取完（table 里有的直接读）；表达式、模板这些字段仍在每个条目上按原路径求值。
+    const found = this.fieldTable(stage, loaded, TOC_TABLE_FIELDS);
+    // 字段全在表里时不用再取条目；有字段留在原路径，或者在做影子对比，就还得取。
+    const needItems = !found || found.partial || found.shadow;
+    const items: NativeValue[] = needItems ?
+      await this.listItems(stage.list || '', loaded.scope, loaded.baseUrl, 'toc.list') : [];
+    // 两边条目数对不上（不规范的页面两种解析结果不同）时不混用，整页按原路径。
+    const usable = found && (!needItems ||
+      Math.min(found.rows, MAX_LIST_ITEMS) === Math.min(items.length, MAX_LIST_ITEMS)) ? found : null;
+    if (found && !usable) found.report(this.definition.url, 'toc', items.length);
+    // 影子对比时结果全用原路径的（table 为空），取表的值只交给 compare。
+    const table = usable && !usable.shadow ? usable : null;
+    const shadow = usable && usable.shadow ? usable : null;
+    const count = table ? Math.min(table.rows, MAX_LIST_ITEMS) : items.length;
+    const whole = table !== null && !table.partial;
+    try {
+      return await this.appendTocRows(stage, loaded, chapters, limit, pacer, items, table, shadow, count, whole);
+    } finally {
+      if (shadow) shadow.report(this.definition.url, 'toc', items.length);
+    }
+  }
+
+  private async appendTocRows(stage: NativeTocSpec, loaded: StagePage, chapters: NativeChapterRecord[], limit: number,
+    pacer: UiPacer, items: NativeValue[], table: NativeFieldTable | null, shadow: NativeFieldTable | null,
+    count: number, whole: boolean): Promise<boolean> {
     const fields = stage.fields || {};
-    for (const item of (await this.listItems(stage.list || '', loaded.scope, loaded.baseUrl, 'toc.list'))) {
-      if (pacer.due()) {
+    for (let row = 0; row < count; row++) {
+      // 整页都在表里时每条只是读几个字符串，隔一段再看要不要让出。
+      if ((!whole || (row & 255) === 255) && pacer.due()) {
         await pacer.yield();
         if (this.cancelled()) return true;
       }
-      const itemScope = loaded.scope.child().set('item', item).set('index', chapters.length);
-      const title = NativeExpr.toText((await this.value(fields['title'], itemScope, false, 'toc.fields.title'))).trim();
+      const itemScope = whole ? null : loaded.scope.child().set('item', items[row]).set('index', chapters.length);
+      const read = async (name: string): Promise<NativeValue> => {
+        const value = await this.value(fields[name], itemScope as NativeScope, false, `toc.fields.${name}`);
+        if (shadow) shadow.compare(row, name, value);
+        return value;
+      };
+      const title = NativeExpr.toText(table && table.has('title') ? table.value(row, 'title') : await read('title')).trim();
       if (!title) continue;
-      const isVolume = NativeExpr.isTruthy((await this.value(fields['isVolume'], itemScope, false, 'toc.fields.isVolume')));
+      const isVolume = NativeExpr.isTruthy(table && table.has('isVolume') ? table.value(row, 'isVolume') : await read('isVolume'));
       const url = NativeExpr.resolveUrl(
-        this.firstLine(this.first((await this.value(fields['url'], itemScope, false, 'toc.fields.url')))), loaded.baseUrl);
+        this.firstLine(this.first(table && table.has('url') ? table.value(row, 'url') : await read('url'))), loaded.baseUrl);
       if (!url && !isVolume) continue;
       chapters.push({
         title: title,
         url: url,
-        isVip: NativeExpr.isTruthy((await this.value(fields['isVip'], itemScope, false, 'toc.fields.isVip'))),
-        isPay: NativeExpr.isTruthy((await this.value(fields['isPay'], itemScope, false, 'toc.fields.isPay'))),
+        isVip: NativeExpr.isTruthy(table && table.has('isVip') ? table.value(row, 'isVip') : await read('isVip')),
+        isPay: NativeExpr.isTruthy(table && table.has('isPay') ? table.value(row, 'isPay') : await read('isPay')),
         isVolume: isVolume,
         tag: fields['tag'] === undefined ? '' :
-          NativeExpr.toText((await this.value(fields['tag'], itemScope, false, 'toc.fields.tag'))).trim(),
+          NativeExpr.toText(table && table.has('tag') ? table.value(row, 'tag') : await read('tag')).trim(),
         updateTime: fields['updateTime'] === undefined ? '' :
-          NativeExpr.toText((await this.value(fields['updateTime'], itemScope, false, 'toc.fields.updateTime'))).trim(),
+          NativeExpr.toText(table && table.has('updateTime') ? table.value(row, 'updateTime') : await read('updateTime')).trim(),
         wordCount: fields['wordCount'] === undefined ? '' :
-          NativeExpr.toText((await this.value(fields['wordCount'], itemScope, false, 'toc.fields.wordCount'))).trim(),
+          NativeExpr.toText(table && table.has('wordCount') ? table.value(row, 'wordCount') : await read('wordCount')).trim(),
         type: fields['type'] === undefined ? '' :
-          NativeExpr.toText((await this.value(fields['type'], itemScope, false, 'toc.fields.type'))).trim().toLowerCase()
+          NativeExpr.toText(table && table.has('type') ? table.value(row, 'type') : await read('type')).trim().toLowerCase()
       });
       if (chapters.length >= MAX_LIST_ITEMS || (limit > 0 && chapters.length >= limit)) return true;
     }
     return false;
+  }
+
+  /**
+   * 列表页的取表结果（见 NativeFieldTable）；宿主没开、调试中、脚本阶段，或者这页不适用时返回 null。
+   * 调试时不走：执行明细要逐条规则记录。
+   */
+  private fieldTable(stage: NativeStageSpec, loaded: StagePage, names: string[]): NativeFieldTable | null {
+    if (!this.host.selectTable || this.host.trace || stage.script) return null;
+    return NativeFieldTable.build(this.host, loaded.scope.get('item'), stage.list, stage.fields || {}, names, loaded.baseUrl);
   }
 
   /** nextUrl 的结果：一个地址是下一页；列表或多行文本是剩余全部分页。已补全、去重。 */
@@ -2362,15 +2418,23 @@ export class NativeSourceRunner {
   private async readBooks(stage: NativeStageSpec, loaded: StagePage, prefix: string): Promise<NativeBookRecord[]> {
     const books: NativeBookRecord[] = [];
     const items = (await this.listItems(stage.list || '', loaded.scope, loaded.baseUrl, `${prefix}.list`));
+    // 条目照旧按原路径取（表达式字段要用），纯选择器字段从取表结果里读；两边条目数对不上就不用表。
+    // 影子对比时 readBook 照原路径取值，只把每个值交给表去比。
+    let table = this.fieldTable(stage, loaded, BOOK_TABLE_FIELDS);
+    if (table && table.rows !== items.length) {
+      table.report(this.definition.url, prefix, items.length);
+      table = null;
+    }
     let scriptValues: Record<string, NativeValue>[] = [];
     for (let i = 0; i < items.length; i++) {
       if (i % 16 === 0) scriptValues = await this.readScriptFields(stage.fields || {}, loaded.scope,
         items.slice(i, i + 16), i, prefix);
       const itemScope = loaded.scope.child().set('item', items[i]).set('index', i);
       const book = (await this.readBook(stage.fields || {}, itemScope, loaded.baseUrl, prefix,
-        scriptValues[i % 16] || {}));
+        scriptValues[i % 16] || {}, table, i));
       if (book.name && book.bookUrl) books.push(book);
     }
+    if (table) table.report(this.definition.url, prefix, items.length);
     return books;
   }
 
@@ -2404,11 +2468,15 @@ export class NativeSourceRunner {
   }
 
   private async readBook(fields: Record<string, NativeValue>, scope: NativeScope, baseUrl: string,
-    prefix: string, scriptValues?: Record<string, NativeValue>): Promise<NativeBookRecord> {
+    prefix: string, scriptValues?: Record<string, NativeValue>, table: NativeFieldTable | null = null,
+    row: number = 0): Promise<NativeBookRecord> {
     const scripted = scriptValues || (await this.readScriptFields(fields, scope, null, 0, prefix))[0] || {};
     const read = async (name: string): Promise<NativeValue> => {
       if (!Object.prototype.hasOwnProperty.call(scripted, name)) {
-        return await this.value(fields[name], scope, false, `${prefix}.fields.${name}`);
+        if (table && !table.shadow && table.has(name)) return table.value(row, name);
+        const found = await this.value(fields[name], scope, false, `${prefix}.fields.${name}`);
+        if (table && table.shadow) table.compare(row, name, found);
+        return found;
       }
       const value = scripted[name];
       this.traceRule(`${prefix}.fields.${name}`, fields[name], value, false, scope);

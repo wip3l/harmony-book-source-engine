@@ -1,0 +1,6 @@
+{
+  "name": "libhtmlquery.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "HTML list table extraction for the source engine."
+}

@@ -1179,7 +1179,10 @@ export class BookSourceStageWebRuntime {
       `globalThis.__legadoHarmonyStageExposedNames=[];` +
       `function bytes(v){if(v instanceof Uint8Array)return Array.from(v);if(Array.isArray(v))return v;` +
       `return Array.from(new TextEncoder().encode(String(v??'')));}` +
-      `function b64e(v){try{let s='';for(const x of bytes(v))s+=String.fromCharCode(Number(x)&255);return btoa(s);}catch(e){return '';}}` +
+      // 字符串先编成 Uint8Array 再整块转：逐字节拼接在一千多章、每章一个 base64 地址的目录上要多花一二十毫秒。
+      `function b64e(v){try{let s='';if(Array.isArray(v)){for(const x of v)s+=String.fromCharCode(Number(x)&255);return btoa(s);}` +
+      `const u=v instanceof Uint8Array?v:new TextEncoder().encode(String(v??''));` +
+      `for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s);}catch(e){return '';}}` +
       `function b64d(v){try{const s=atob(String(v??''));const a=[];for(let i=0;i<s.length;i++)a.push(s.charCodeAt(i)&255);` +
       `return new TextDecoder().decode(new Uint8Array(a));}catch(e){return '';}}` +
       `function hexD(v){try{v=String(v??'').replace(/\\s+/g,'');const a=[];for(let i=0;i<v.length;i+=2)` +
