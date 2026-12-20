@@ -78,6 +78,9 @@ struct Pick {
 struct StepText {
     bool child = false;  // true：上一步的直接子元素；false：上一步的后代
     std::string css;
+    // 这一步写到的 class 和 id 原样，命中后再按大小写核对一遍（见 sameCase）。
+    std::vector<std::string> classes;
+    std::vector<std::string> ids;
     Pick pick;
 };
 
@@ -186,6 +189,8 @@ bool splitSelector(const std::string &raw, std::vector<StepText> &steps) {
         if (name.empty() || isDigit(name[0]) || name[0] == '-') return false;
         StepText step;
         step.css = prefix[0] == 'c' ? "." + name : (prefix[0] == 'i' ? "#" + name : name);
+        if (prefix[0] == 'c') step.classes.push_back(name);
+        else if (prefix[0] == 'i') step.ids.push_back(name);
         if (end < sel.size()) {
             // tag.a.0 / tag.a.-1 取第几个；tag.a[0:2] 取区间（左闭右开）、tag.a[1] 取一个。
             const bool bracket = sel[end] == '[';
@@ -268,6 +273,7 @@ bool splitSelector(const std::string &raw, std::vector<StepText> &steps) {
             if (i >= sel.size() || !(isAlpha(sel[i]) || sel[i] == '_')) return false;
             while (i < sel.size() && isNameChar(sel[i])) i++;
             current.css.append(sel, start, i - start);
+            (c == '.' ? current.classes : current.ids).push_back(sel.substr(start + 1, i - start - 1));
             continue;
         }
         if (c == '[') {
@@ -306,6 +312,8 @@ bool splitSelector(const std::string &raw, std::vector<StepText> &steps) {
 struct Step {
     bool child = false;
     lxb_css_selector_list_t *list = nullptr;
+    std::vector<std::string> classes;
+    std::vector<std::string> ids;
     Pick pick;
 };
 
@@ -324,10 +332,43 @@ typedef std::vector<lxb_dom_node_t *> Nodes;
 
 struct Hits {
     Nodes nodes;
+    const Step *step = nullptr;
 };
 
+std::string attributeOf(lxb_dom_node_t *node, const char *name) {
+    size_t length = 0;
+    const lxb_char_t *value = lxb_dom_element_get_attribute(lxb_dom_interface_element(node),
+        reinterpret_cast<const lxb_char_t *>(name), std::strlen(name), &length);
+    return value == nullptr ? std::string() : std::string(reinterpret_cast<const char *>(value), length);
+}
+
+// 选择器引擎比较 class 和 id 时总是不分大小写（和页面是不是怪异模式无关），原实现区分大小写：.name 不该选到
+// class="Name"，混淆过的类名（aB1x、Ab1x）更不能混在一起。所以引擎的命中要在这里按原样再核对一遍。
+bool sameCase(lxb_dom_node_t *node, const Step &step) {
+    if (!step.ids.empty()) {
+        const std::string id = attributeOf(node, "id");
+        for (const std::string &name : step.ids) {
+            if (id != name) return false;
+        }
+    }
+    if (step.classes.empty()) return true;
+    const std::string list = attributeOf(node, "class");
+    for (const std::string &name : step.classes) {
+        bool found = false;
+        size_t i = 0;
+        while (!found && i < list.size()) {
+            const size_t end = std::min(list.find_first_of(" \t\n\f\r", i), list.size());
+            found = end - i == name.size() && list.compare(i, name.size(), name) == 0;
+            i = end + 1;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 lxb_status_t onHit(lxb_dom_node_t *node, lxb_css_selector_specificity_t, void *ctx) {
-    static_cast<Hits *>(ctx)->nodes.push_back(node);
+    Hits *hits = static_cast<Hits *>(ctx);
+    if (hits->step == nullptr || sameCase(node, *hits->step)) hits->nodes.push_back(node);
     return LXB_STATUS_OK;
 }
 
@@ -470,6 +511,8 @@ public:
             Step step;
             step.child = text.child;
             step.pick = text.pick;
+            step.classes = text.classes;
+            step.ids = text.ids;
             step.list = lxb_css_selectors_parse(parser_, reinterpret_cast<const lxb_char_t *>(text.css.data()), text.css.size());
             if (step.list == nullptr || parser_->status != LXB_STATUS_OK) return false;
             steps.push_back(step);
@@ -495,7 +538,7 @@ public:
             }
         }
         if (lxb_html_document_parse_chunk_end(doc_) != LXB_STATUS_OK) return false;
-        // 没有 doctype 的页面会进怪异模式，class、id 变成不分大小写；原实现区分大小写，这里固定按标准模式匹配。
+        // 固定按标准模式匹配，不随页面有没有 doctype 变。class、id 的大小写另由 sameCase 核对。
         doc_->dom_document.compat_mode = LXB_DOM_DOCUMENT_CMODE_NO_QUIRKS;
         return true;
     }
@@ -511,6 +554,7 @@ public:
         Nodes next;
         for (size_t i = 0; i < steps.size(); i++) {
             const Step &step = steps[i];
+            hits_.step = &step;
             next.clear();
             // 只有一个上下文时结果本来就不重复，不用查重（逐条目取字段几乎都是这种情况）。
             const bool single = current.size() == 1;
