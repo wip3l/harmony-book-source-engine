@@ -46,7 +46,13 @@ napi_value Table(napi_env env, napi_callback_info info) {
         if (napi_get_element(env, args[2], i, &item) != napi_ok || !readString(env, item, fields[i], 4096)) return undefined;
     }
 
-    const htmlquery::TableResult result = htmlquery::table(html, listRule, fields);
+    // 异常不能穿过 NAPI 边界（会直接终止进程）：内存不足等情况一律当作不接手，由原路径处理。
+    htmlquery::TableResult result;
+    try {
+        result = htmlquery::table(html, listRule, fields);
+    } catch (...) {
+        return undefined;
+    }
     if (!result.handled) return undefined;
     napi_value array = nullptr;
     if (napi_create_array_with_length(env, result.cells.size(), &array) != napi_ok) return undefined;
@@ -65,8 +71,13 @@ napi_value Supports(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     std::string rule;
-    bool ok = napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && argc >= 1 &&
-              readString(env, args[0], rule, 4096) && htmlquery::supports(rule);
+    bool ok = false;
+    try {
+        ok = napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && argc >= 1 &&
+             readString(env, args[0], rule, 4096) && htmlquery::supports(rule);
+    } catch (...) {
+        ok = false;
+    }
     napi_value result = nullptr;
     napi_get_boolean(env, ok, &result);
     return result;

@@ -1,6 +1,7 @@
 #include "html_table.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_set>
@@ -332,21 +333,35 @@ lxb_status_t onHit(lxb_dom_node_t *node, lxb_css_selector_specificity_t, void *c
 
 // 与 AnalyzeRule.stripHtml 对齐：<br> 换行，</p>、</div> 空一行，</li> 换行，其余标签只取里面的文字。
 // script、style 里的文字也照取，和原实现一样（原实现只是去掉标签）。
-void appendText(lxb_dom_node_t *node, std::string &out) {
-    for (lxb_dom_node_t *child = node->first_child; child != nullptr; child = child->next) {
-        if (child->type == LXB_DOM_NODE_TYPE_TEXT) {
-            const lxb_dom_character_data_t *data = lxb_dom_interface_character_data(child);
+// 不用递归：不闭合的标签能让页面嵌套几万层，递归会把栈用完。
+void appendText(lxb_dom_node_t *root, std::string &out) {
+    const auto close = [&out](const lxb_dom_node_t *element) {
+        if (element->local_name == LXB_TAG_P || element->local_name == LXB_TAG_DIV) out += "\n\n";
+        else if (element->local_name == LXB_TAG_LI) out += '\n';
+    };
+    lxb_dom_node_t *node = root->first_child;
+    while (node != nullptr) {
+        if (node->type == LXB_DOM_NODE_TYPE_TEXT) {
+            const lxb_dom_character_data_t *data = lxb_dom_interface_character_data(node);
             out.append(reinterpret_cast<const char *>(data->data.data), data->data.length);
-        } else if (child->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-            if (child->local_name == LXB_TAG_BR) {
+        } else if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            if (node->local_name == LXB_TAG_BR) {
                 out += '\n';
-                continue;
+            } else if (node->local_name != LXB_TAG_TEMPLATE) {
+                if (node->first_child != nullptr) {
+                    node = node->first_child;
+                    continue;
+                }
+                close(node);
             }
-            if (child->local_name == LXB_TAG_TEMPLATE) continue;
-            appendText(child, out);
-            if (child->local_name == LXB_TAG_P || child->local_name == LXB_TAG_DIV) out += "\n\n";
-            else if (child->local_name == LXB_TAG_LI) out += '\n';
         }
+        // 往后走；没有后一个兄弟就回到父元素（它里面的内容已经取完，补上它的结束分段），直到回到起点。
+        while (node->next == nullptr) {
+            node = node->parent;
+            if (node == nullptr || node == root) return;
+            close(node);
+        }
+        node = node->next;
     }
 }
 
@@ -421,6 +436,10 @@ std::string elementText(lxb_dom_node_t *node) {
     return finishText(raw);
 }
 
+// 解析时每块的字节数与允许的未闭合元素层数（见 Session::parse）。
+const size_t PARSE_CHUNK_BYTES = 16 * 1024;
+const size_t MAX_OPEN_ELEMENTS = 1024;
+
 class Session {
 public:
     Session() {
@@ -461,9 +480,21 @@ public:
     bool parse(const std::string &html) {
         doc_ = lxb_html_document_create();
         if (doc_ == nullptr) return false;
-        if (lxb_html_document_parse(doc_, reinterpret_cast<const lxb_char_t *>(html.data()), html.size()) != LXB_STATUS_OK) {
-            return false;
+        // 分块喂给解析器，块与块之间看一眼还没闭合的元素有多少层：不闭合的标签重复几万次的页面，
+        // 解析耗时按层数的平方涨（每来一个标签都要回头查一遍没闭合的祖先），几十万字节就能卡住十几秒。
+        // 正常页面只有几十层；超过上限就不接手。
+        if (lxb_html_document_parse_chunk_begin(doc_) != LXB_STATUS_OK) return false;
+        const lxb_char_t *data = reinterpret_cast<const lxb_char_t *>(html.data());
+        for (size_t offset = 0; offset < html.size(); offset += PARSE_CHUNK_BYTES) {
+            const size_t size = std::min(PARSE_CHUNK_BYTES, html.size() - offset);
+            if (lxb_html_document_parse_chunk(doc_, data + offset, size) != LXB_STATUS_OK) return false;
+            const lxb_html_parser_t *parser = static_cast<const lxb_html_parser_t *>(doc_->dom_document.parser);
+            if (parser != nullptr && parser->tree != nullptr && parser->tree->open_elements != nullptr &&
+                parser->tree->open_elements->length > MAX_OPEN_ELEMENTS) {
+                return false;
+            }
         }
+        if (lxb_html_document_parse_chunk_end(doc_) != LXB_STATUS_OK) return false;
         // 没有 doctype 的页面会进怪异模式，class、id 变成不分大小写；原实现区分大小写，这里固定按标准模式匹配。
         doc_->dom_document.compat_mode = LXB_DOM_DOCUMENT_CMODE_NO_QUIRKS;
         return true;
@@ -602,6 +633,12 @@ bool supports(const std::string &fieldRule) {
     return planField(session, fieldRule, plan) && plan.take != Take::None;
 }
 
+namespace {
+// 取字段阶段的上限：正常页面远远到不了（几千章的目录是几百 KB、几十毫秒）。
+const size_t MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
+const std::chrono::milliseconds MAX_EXTRACT_TIME(1500);
+}  // namespace
+
 TableResult table(const std::string &html, const std::string &listRule, const std::vector<std::string> &fields) {
     TableResult result;
     if (html.empty() || fields.empty()) return result;
@@ -617,11 +654,18 @@ TableResult table(const std::string &html, const std::string &listRule, const st
     Nodes items;
     if (!session.select(session.root(), listSteps, false, items) || items.empty()) return result;
 
+    // 条目层层嵌套的页面（成千上万层没闭合的标签）上，每个条目都要把里面所有条目再扫一遍、再输出一遍，
+    // 工作量和输出按条目数的平方涨。超过上限就不接手，交回原路径按它自己的限制处理。
+    const auto startedAt = std::chrono::steady_clock::now();
+    size_t outputBytes = 0;
     result.cells.reserve(items.size() * fields.size());
     Nodes current;
     Nodes next;
     Nodes found;
     for (lxb_dom_node_t *item : items) {
+        if (outputBytes > MAX_OUTPUT_BYTES || std::chrono::steady_clock::now() - startedAt > MAX_EXTRACT_TIME) {
+            return TableResult();
+        }
         for (const FieldPlan &plan : plans) {
             if (plan.take == Take::None) {
                 result.cells.emplace_back();
@@ -657,6 +701,7 @@ TableResult table(const std::string &html, const std::string &listRule, const st
                 if (!cell.empty()) cell += plan.joiner;
                 cell += value;
             }
+            outputBytes += cell.size();
             result.cells.push_back(std::move(cell));
         }
     }
