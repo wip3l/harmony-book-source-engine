@@ -9,6 +9,7 @@
   "license": "GPL-3.0",
   "dependencies": {
     "@devzeng/quickjs": "file:../quickjs",
-    "libhtmlquery.so": "file:./src/main/cpp/types/libhtmlquery"
+    "libhtmlquery.so": "file:./src/main/cpp/types/libhtmlquery",
+    "libsourceregex.so": "file:./src/main/cpp/types/libsourceregex"
   }
 }

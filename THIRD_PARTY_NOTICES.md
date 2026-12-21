@@ -44,6 +44,15 @@
 
 用于书源列表页（目录、搜索、发现）的原生解析。原始许可与声明见 [sourceengine/src/main/cpp/third_party/lexbor/LICENSE](sourceengine/src/main/cpp/third_party/lexbor/LICENSE) 和同目录的 NOTICE。
 
+## PCRE2
+
+- 组件：PCRE2 正则表达式库 10.49（源码位于 `sourceengine/src/main/cpp/third_party/pcre2/`，库源码未修改，另写 config.h，只编译 16 位库，不含即时编译）
+- 上游项目：https://github.com/PCRE2Project/pcre2
+- 许可证：BSD-3-Clause WITH PCRE2-exception
+- 版权所有：Copyright (c) 1997-2007 University of Cambridge；Copyright (c) 2007-2024 Philip Hazel
+
+用于正则替换规则的原生执行（`NativeRegex`）。原始许可见 [sourceengine/src/main/cpp/third_party/pcre2/LICENCE.md](sourceengine/src/main/cpp/third_party/pcre2/LICENCE.md)。
+
 ## 完整许可文本
 
-MIT 与 Apache-2.0 的完整许可文本见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
+MIT、Apache-2.0 与 BSD-3-Clause 的完整许可文本见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。

@@ -1,0 +1,36 @@
+/* 书源内核用的 PCRE2 编译配置（手写，替代 configure/CMake 生成的 config.h）：只编 16 位库、带 Unicode、不带 JIT。
+   PCRE2_CODE_UNIT_WIDTH=16 与 HAVE_CONFIG_H 由 CMakeLists 传入。 */
+
+#define HAVE_ASSERT_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_LIMITS_H 1
+#define HAVE_STDINT_H 1
+#define HAVE_STDIO_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_BUILTIN_MUL_OVERFLOW 1
+#define HAVE_BUILTIN_UNREACHABLE 1
+
+#define SUPPORT_PCRE2_16 1
+#define SUPPORT_UNICODE 1
+#define PCRE2_STATIC 1
+
+#define HEAP_LIMIT 20000000
+#define LINK_SIZE 4
+#define MATCH_LIMIT 10000000
+#define MATCH_LIMIT_DEPTH MATCH_LIMIT
+#define MAX_NAME_COUNT 10000
+#define MAX_NAME_SIZE 128
+#define MAX_VARLOOKBEHIND 255
+#define NEWLINE_DEFAULT 2
+#define PARENS_NEST_LIMIT 250
+
+#define PACKAGE "pcre2"
+#define PACKAGE_BUGREPORT ""
+#define PACKAGE_NAME "PCRE2"
+#define PACKAGE_STRING "PCRE2 10.49"
+#define PACKAGE_TARNAME "pcre2"
+#define PACKAGE_URL ""
+#define PACKAGE_VERSION "10.49"
+
+#define PCRE2_EXPORT

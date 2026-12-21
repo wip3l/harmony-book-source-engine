@@ -302,4 +302,5 @@ export { NativePureRule } from './src/main/ets/core/nativesource/NativePureRule'
 export { SourceDefinitionCache } from './src/main/ets/core/nativesource/SourceDefinitionCache';
 export type { HttpRetrySpec } from './src/main/ets/core/http/HttpRetryPolicy';
 export { HtmlTable } from './src/main/ets/core/rule/HtmlTable';
+export { NativeRegex } from './src/main/ets/core/rule/NativeRegex';
 export type { NativeTableShadowReport, NativeTableShadowField } from './src/main/ets/core/nativesource/NativeFieldTable';

@@ -108,6 +108,14 @@ node scripts/neutral-source-engine-check.mjs
 - `HtmlTable.shadow` 为 `true` 且 `enabled` 为 `false` 时只做对比：结果仍用原路径的，每页列表的差异经 `HtmlTable.onShadowReport` 交给宿主，用来在打开之前找出受影响的规则。它会多解析一遍，只适合调试包。
 - 这两个开关是本线程的静态变量，在 TaskPool 或 Worker 里执行规则时要在那个线程里另设。
 
+## 可选的原生正则替换
+
+`NativeRegex.replaceParts` 用原生模块 `libsourceregex.so`（C++ 与 PCRE2 16 位库，不开即时编译，随本包用 CMake 编译）执行与 `BudgetedRegexReplace.replace` 相同的全局替换：规则先按 JS 语法完整解析，再改写成 PCRE2 不会另作解释的写法，结果逐字相同。ArkTS 的正则执行器不能打断，长章节配复杂规则时会拖住共享堆 GC；原生一侧在 NAPI 回调里执行，线程处于原生状态，单条规则由时间预算兜住，预算用完按超时处理（回溯上限按剩余时间放宽，不会比 ArkTS 先放弃）。
+
+- 返回 `undefined` 表示不接手，调用方照原样用 `BudgetedRegexReplace`：`u`、`v` 标志，`(?i:)` 这类局部标志，八进制转义，量词套在断言上，可以匹配空串又还有可选轮次的量词（只可选一次、里面没有别的捕获组的 `(\W*)?` 这类照常接手），被反向引用或替换串引用、又套在可重复量词里的捕获组，带捕获组、反向引用或长度没有上限的后行断言；忽略大小写的规则遇到 Å、ẞ、带下加 iota 的希腊字母等两边大小写规则不同的字母时，这一次替换也不接手。完整清单见 `js_regex.h`。
+- `NativeRegex.enabled`、`NativeRegex.shadow` 由宿主设置，`mode()` 给出当前模式。TaskPool 看不到这两个静态变量，宿主在主线程读 `mode()` 后作为参数传进任务。
+- 改动 `js_regex.cpp` 后运行 `node --experimental-strip-types scripts/native-regex-check.mjs`：用本机编译器编出同一份 C++，与 JS 引擎逐字对照手写用例、Android 写法转换后的规则、逐个字符的忽略大小写和按种子生成的随机规则（`--rounds`、`--seed`；`--sanitize` 用 ASan 与 UBSan 编译）。没有编译器时跳过。
+
 ## 可选的后台纯解析与定义缓存
 
 `SourceEngineHostAdapter.nativeParsing(input, source)` 是可信宿主的后台解析端口，输入输出均为 JSON 字符串。当前仅对宿主通过 `setReaderImagesDeferred(source, true)` 标记的阅读请求启用；未接入时保持原有行为，下载调用不受影响。书源 JSON、规则语法和导入格式不变，不需要重新编写或迁移书源。
