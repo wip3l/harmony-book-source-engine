@@ -1,4 +1,5 @@
-// 原生正则替换（sourceengine/src/main/cpp/js_regex.cpp，PCRE2）与 BudgetedRegexReplace（JS 引擎）逐字比对。
+// 原生正则替换（sourceengine/src/main/cpp/js_regex.cpp，PCRE2）与 BudgetedRegexReplace（JS 引擎）逐字比对；
+// 找命中（Regex::FindRanges）与带 g 的 JS 正则从 lastIndex 起反复 exec 的结果比对。
 //
 // 用本机 C/C++ 编译器把 PCRE2、js_regex.cpp 和 scripts/native/js_regex_driver.cpp 编成命令行程序，
 // 手写用例 + 按种子生成的随机正则/文本/替换串一起跑，要求：
@@ -86,6 +87,9 @@ function runNative(jobs) {
     putU16(chunks, job.text);
     chunks.push(Buffer.from([job.acrossLines ? 1 : 0]));
     putU32(chunks, job.budgetMs ?? 10000);
+    chunks.push(Buffer.from([job.find ? 1 : 0]));
+    putU32(chunks, job.from ?? 0);
+    putU32(chunks, job.acceptEnd ?? 0);
   }
   const input = path.join(work, 'jobs.bin');
   const output = path.join(work, 'results.bin');
@@ -111,10 +115,19 @@ function runNative(jobs) {
     pos += length;
     return text;
   };
-  return jobs.map(() => {
+  return jobs.map((job) => {
     const status = bytes[pos++];
     const result = { status };
-    if (status === 0) result.text = u16(); else result.reason = ascii();
+    if (status === 0 && job.find) {
+      result.next = u32();
+      const count = u32();
+      result.ranges = [];
+      for (let i = 0; i < count; i++) result.ranges.push(u32() | 0);
+    } else if (status === 0) {
+      result.text = u16();
+    } else {
+      result.reason = ascii();
+    }
     result.translated = u16();
     return result;
   });
@@ -128,12 +141,40 @@ const WORKER_SOURCE = `
 const { workerData } = require('node:worker_threads');
 import(workerData.module).then(({ BudgetedRegexReplace }) => {
   const flag = new Int32Array(workerData.flag);
+  // 找命中：与阅读页 ReaderRegexRuleHits.regexRanges 相同的 exec 循环。
+  const find = (regex, text, from, acceptEnd) => {
+    const ranges = [];
+    let next = from;
+    regex.lastIndex = from;
+    let match = regex.exec(text);
+    while (match) {
+      const start = match.index;
+      if (start >= acceptEnd) break;
+      const end = start + match[0].length;
+      if (end > start) {
+        ranges.push(start, end);
+        next = end;
+      } else {
+        next = start + 1;
+        if (start >= text.length) break;
+        regex.lastIndex = Math.max(regex.lastIndex + 1, start + 1);
+      }
+      match = regex.exec(text);
+    }
+    return { ranges, next };
+  };
   workerData.port.on('message', (job) => {
     let result;
     try {
-      new RegExp(job.source, job.flags);
-      const matcher = new BudgetedRegexReplace(job.source, job.flags, job.text.indexOf('\\r') >= 0);
-      result = { text: matcher.replace(job.text, job.replacement, Date.now() + 600000) };
+      const regex = new RegExp(job.source, job.flags);
+      if (job.find) {
+        result = find(new RegExp(job.source, job.flags.indexOf('g') >= 0 ? job.flags : job.flags + 'g'), job.text,
+          job.from, job.acceptEnd);
+      } else {
+        const matcher = new BudgetedRegexReplace(job.source, job.flags, job.text.indexOf('\\r') >= 0);
+        result = { text: matcher.replace(job.text, job.replacement, Date.now() + 600000) };
+      }
+      void regex;
     } catch (_) {
       result = { syntaxError: true };
     }
@@ -170,7 +211,8 @@ class JsBaseline {
 
   /** 与 BudgetedRegexReplace 的结果；JS 构造时报错返回 { syntaxError }，超时返回 null。 */
   run(job) {
-    this.port.postMessage({ source: job.source, flags: job.flags, replacement: job.replacement, text: job.text });
+    this.port.postMessage({ source: job.source, flags: job.flags, replacement: job.replacement, text: job.text,
+      find: !!job.find, from: job.from ?? 0, acceptEnd: job.acceptEnd ?? 0 });
     if (Atomics.wait(this.flag, 0, 0, JS_TIMEOUT_MS) === 'timed-out') {
       this.worker.terminate();
       this.port.close();
@@ -191,6 +233,11 @@ function makeJob(source, flags, replacement, text) {
   const base = flags.replace(/[gy]/g, '');
   const acrossLines = BudgetedRegexReplace.canMatchAcrossLines(source, base, text.indexOf('\r') >= 0);
   return { source, flags, replacement, text, acrossLines };
+}
+
+/** 找命中的作业：from 起找，只认起点在 acceptEnd 之前的命中（默认整段）。 */
+function makeFind(source, flags, text, from = 0, acceptEnd = text.length + 1) {
+  return { source, flags, replacement: '', text, acrossLines: false, find: true, from, acceptEnd };
 }
 
 // ---------- 手写用例（必须接手） ----------
@@ -262,6 +309,30 @@ for (const [source, flags, replacement] of required) {
   for (const text of [chapter, short, '']) {
     jobs.push(makeJob(source, flags, replacement, text));
     meta.push({ required: true });
+    jobs.push(makeFind(source, flags, text));
+    meta.push({ required: true });
+  }
+  // 阅读页按段落窗口找：从中间起找、只认前一截里的起点。
+  jobs.push(makeFind(source, flags, chapter, 20, 90));
+  meta.push({ required: true });
+}
+
+// ---------- 阅读页强调规则的常见写法（找命中） ----------
+// 跨段落匹配时分段换行换成私用区字 U+E000，. 与 [^】] 都能越过它。
+
+const P = String.fromCharCode(0xE000);
+const fontText = ['　　【叮！恭喜宿主获得新手大礼包】', '　　“你好，”他说，“明天见。”', '　　「这是', '跨段的话」',
+  '　　张三看着李四，李四没说话。【系统提示：', '任务完成】', '　　“没有闭合的开引号' + '很长的一段'.repeat(60)].join('\n');
+const fontRules = [
+  '【.*?】', '【[^】]*】', '“[^”]*”', '「[^」]*」', '“.*?”', '张三|李四', '(?:张三|李四)(?=[看没])',
+  '^　*【.+】$', '[【「“][^】」”]*[】」”]', '\\S+？', '第[0-9一二三四五六七八九十百千]+章',
+];
+for (const source of fontRules) {
+  for (const text of [fontText, fontText.split('\n').join(P)]) {
+    jobs.push(makeFind(source, 'g', text));
+    meta.push({ required: true });
+    jobs.push(makeFind(source, 'g', text, 30, 60));
+    meta.push({ required: true });
   }
 }
 
@@ -303,6 +374,8 @@ for (const [rule, replacement, mustTake] of javaRules) {
   for (const text of javaTexts) {
     jobs.push(makeJob(conversion.source, conversion.flags, JavaRegexCompat.convertReplacement(replacement), text));
     meta.push({ required: mustTake });
+    jobs.push(makeFind(conversion.source, conversion.flags, text));
+    meta.push({ required: mustTake });
   }
 }
 
@@ -317,6 +390,17 @@ const tricky = [
   // 量词里面的捕获组：JS 每轮清空，PCRE2 保留上一轮的值。
   ['(?:(a)|b)+', 'g', '[$1]', 'ab ba'],
   ['(?:(a)|b)+\\1', 'g', '[$&]', 'aba abaa'],
+  // PCRE2 把 [Bb] 当作忽略大小写的 B：断言给出的首字符与必须出现的 b 只差大小写，单个 b 的命中不能跳过。
+  ['(?=[Bb])(?:Bb|b)', 'g', '[$&]', 'Bb b x b'],
+  ['(?=b)(?:[Bb]b|[Bb])', 'g', '[$&]', 'bb b x b'],
+  ['((?<n>B[\\bZ])b)|b', 'g', '[$&]', 'xb\\r\\nb Bzb'],
+  ['(?:Ww|w)', 'g', '[$&]', 'Ww w x w'],
+  ['(?=[Kk])(?:Kk|k)', 'gi', '[$&]', 'k k \\u212a'],
+  // 可重复的组里引用它自己：JS 每轮开始时把它清空。
+  ['(\\1a){2}', 'g', '[$&]', 'aa aaa'],
+  ['(\\1\\D){1,3}', 'g', '[$&]', 'xx yz'],
+  ['(?=(\\1{1,3}.){1,3}?$)', 'gm', '-', 'a123,K '],
+  ['(a\\1)?b', 'g', '[$&]', 'ab b'],
   // 反向引用本身带量词：所引用的组没参与匹配时每一轮都是空串。
   ['(?:(a)|b)\\1*c', 'g', '[$&]', 'bc aac abc'],
   ['(a)?\\1+', 'g', '[$&]', 'aa b ab'],
@@ -393,6 +477,8 @@ const tricky = [
 for (const [source, flags, replacement, text] of tricky) {
   jobs.push(makeJob(source, flags, replacement, JSON.parse(`"${text}"`)));
   meta.push({ required: false });
+  jobs.push(makeFind(source, flags, JSON.parse(`"${text}"`)));
+  meta.push({ required: false });
 }
 
 // 灾难性回溯：原生要在时间预算处停下报超时（调用方保留原文，与 ArkTS 超时一致），不能卡住。
@@ -440,6 +526,8 @@ for (const c of unsafe) {
   jobs.push(makeJob('a', 'gi', '#', `a${String.fromCharCode(c)}`));
   meta.push({ required: false, mustDecline: true });
 }
+jobs.push(makeFind('a', 'gi', `a${String.fromCharCode(0x212B)}`));
+meta.push({ required: false, mustDecline: true });
 
 // ---------- 随机用例 ----------
 
@@ -529,7 +617,13 @@ for (let round = 0; round < rounds; round++) {
   if (chance(0.15)) flags += 's';
   if (chance(0.03)) flags += 'u';
   if (chance(0.02)) flags += pick(['i', 'm', 's', 'd', 'x']);
-  jobs.push(makeJob(source, flags, genReplacement(), genText()));
+  const text = genText();
+  jobs.push(makeJob(source, flags, genReplacement(), text));
+  meta.push({ required: false });
+  // 找命中：起点与截止位置由轮次推出，不动随机数序列（同一种子生成的规则与文本不变）。
+  const from = round % 3 === 0 ? (round * 7) % (text.length + 1) : 0;
+  const acceptEnd = round % 2 === 0 ? text.length + 1 : from + Math.floor((text.length - from) / 2) + 1;
+  jobs.push(makeFind(source, flags, text, from, acceptEnd));
   meta.push({ required: false });
 }
 
@@ -595,6 +689,15 @@ for (let index = 0; index < jobs.length; index++) {
     continue;
   }
   supported++;
+  if (job.find) {
+    if (actual.next !== want.next || actual.ranges.join(',') !== want.ranges.join(',')) {
+      failures++;
+      console.error(`FAIL find from ${job.from} before ${job.acceptEnd}: ${label}\n` +
+        `  pcre2:    ${show(actual.translated)}\n  expected: next ${want.next} ${show(want.ranges)}\n` +
+        `  actual:   next ${actual.next} ${show(actual.ranges)}`);
+    }
+    continue;
+  }
   if (actual.text !== want.text) {
     failures++;
     console.error(`FAIL ${label}\n  pcre2:    ${show(actual.translated)}\n  expected: ${show(want.text)}\n` +

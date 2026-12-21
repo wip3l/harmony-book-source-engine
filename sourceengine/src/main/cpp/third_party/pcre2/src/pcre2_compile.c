@@ -11198,7 +11198,16 @@ if ((optim_flags & PCRE2_OPTIM_START_OPTIMIZE) != 0)
      * For that example, if we set both firstcu and reqcu to 'a', it would mean
      * the subject string needs to be at least 2 characters long, which is wrong.
      * With more analysis, we would be able to set firstcu in more cases. */
-    if (assertedcuflags < REQ_NONE && assertedcu != reqcu) {
+    /* Local change (harmony-book-source-engine): when either code unit is
+     * caseless, equal values are not the only way for them to be the same
+     * character. /(?=[Bb])(?:Bb|b)/ asserts a caseless 'B' and requires 'b';
+     * taking 'B' as firstcu made the one-character match "b" impossible.
+     * Beyond ASCII the caseless sets can be larger, so the asserted code unit
+     * is not used there. */
+    if (assertedcuflags < REQ_NONE && assertedcu != reqcu &&
+        (reqcuflags >= REQ_NONE ||
+         ((assertedcuflags | reqcuflags) & REQ_CASELESS) == 0 ||
+         (assertedcu < 128 && reqcu < 128 && cb.fcc[assertedcu] != reqcu))) {
       firstcu = assertedcu;
       firstcuflags = assertedcuflags;
     }

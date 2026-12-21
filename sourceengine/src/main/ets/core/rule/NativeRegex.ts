@@ -5,6 +5,8 @@ interface SourceRegexNativeApi {
   supports(source: string, flags: string, replacement: string): string;
   replace(source: string, flags: string, replacement: string, parts: string[], acrossLines: boolean,
     budgetMs: number): string[] | null | undefined;
+  find(source: string, flags: string, subject: string, from: number, acceptEnd: number,
+    budgetMs: number): Int32Array | null | undefined;
 }
 
 /**
@@ -41,6 +43,23 @@ export class NativeRegex {
         acrossLines, Math.max(0, budgetMs));
       if (result === null) return null;
       return Array.isArray(result) && result.length === parts.length ? result : undefined;
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  /**
+   * 与带 g 的 JS 正则从 lastIndex = from 起反复 exec 相同（阅读页强调规则找命中）：只处理起点在 acceptEnd 之前的
+   * 命中，空命中不计入。返回 [next, 起, 止, 起, 止, …]（subject 下标），next 是之后该从哪接着找；超出 budgetMs
+   * 返回 null；不接手返回 undefined。可以在主线程调用：一章正文上的一条规则通常只要几毫秒。
+   */
+  static findRanges(source: string, flags: string, subject: string, from: number, acceptEnd: number,
+    budgetMs: number): Int32Array | null | undefined {
+    try {
+      const result = (nativeSourceRegex as SourceRegexNativeApi).find(source, flags, subject, from, acceptEnd,
+        Math.max(0, budgetMs));
+      if (result === null) return null;
+      return result instanceof Int32Array && result.length >= 1 && result.length % 2 === 1 ? result : undefined;
     } catch (e) {
       return undefined;
     }

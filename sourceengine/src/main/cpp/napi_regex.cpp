@@ -6,6 +6,8 @@
 
 #include <napi/native_api.h>
 
+#include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -15,6 +17,8 @@ namespace {
 const size_t kMaxRuleUnits = jsregex::kMaxPatternLength;
 const size_t kMaxTextUnits = 16 * 1024 * 1024;
 const uint32_t kMaxParts = 1 << 20;
+// 找命中只用于一章正文（或其中几段）：命中最多与字数相当，结果数组按每字 8 字节算也有上限。
+const size_t kMaxFindUnits = 4 * 1024 * 1024;
 
 napi_value Undefined(napi_env env) {
     napi_value value = nullptr;
@@ -82,6 +86,12 @@ napi_value Supports(napi_env env, napi_callback_info info) {
     return MakeString(env, reason);
 }
 
+// 预算：负数、NaN 按 0；上限一天（Infinity 直接转成整数是未定义行为）。
+int64_t BudgetToMs(double budgetMs) {
+    constexpr double kMaxBudgetMs = 24.0 * 60 * 60 * 1000;
+    return static_cast<int64_t>(budgetMs > 0 ? std::min(budgetMs, kMaxBudgetMs) : 0);
+}
+
 // replace(source, flags, replacement, parts, acrossLines, budgetMs)
 // → 每段按 BudgetedRegexReplace.replace 的方式全局替换后的结果；
 //   任一段超时（预算用完或匹配内存超限）返回 null，调用方保留原文；规则或正文不接手返回 undefined，调用方改用 ArkTS。
@@ -126,7 +136,7 @@ napi_value Replace(napi_env env, napi_callback_info info) {
             if (total > kMaxTextUnits) return Undefined(env);
         }
 
-        const int64_t deadline = jsregex::NowMs() + static_cast<int64_t>(budgetMs > 0 ? budgetMs : 0);
+        const int64_t deadline = jsregex::NowMs() + BudgetToMs(budgetMs);
         std::vector<std::u16string> results(count);
         for (uint32_t i = 0; i < count; i++) {
             if (parts[i].empty()) continue;
@@ -154,10 +164,66 @@ napi_value Replace(napi_env env, napi_callback_info info) {
     }
 }
 
+// find(source, flags, subject, from, acceptEnd, budgetMs)
+// → 与带 g 的 JS 正则从 lastIndex = from 起反复 exec 相同（阅读页强调规则找命中，见 Regex::FindRanges）：
+//   Int32Array [next, 起, 止, 起, 止, …]（subject 下标）；超时返回 null；规则或正文不接手返回 undefined。
+napi_value Find(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 6) return Undefined(env);
+    try {
+        std::u16string source;
+        std::string flags;
+        std::u16string subject;
+        if (!ReadUtf16(env, args[0], source, kMaxRuleUnits) || !ReadAscii(env, args[1], flags, 16) ||
+            !ReadUtf16(env, args[2], subject, kMaxFindUnits)) {
+            return Undefined(env);
+        }
+        double from = 0;
+        double acceptEnd = 0;
+        double budgetMs = 0;
+        if (napi_get_value_double(env, args[3], &from) != napi_ok ||
+            napi_get_value_double(env, args[4], &acceptEnd) != napi_ok ||
+            napi_get_value_double(env, args[5], &budgetMs) != napi_ok || !(from >= 0) || !(acceptEnd >= 0)) {
+            return Undefined(env);
+        }
+        std::string reason;
+        std::shared_ptr<const jsregex::Regex> regex = jsregex::CachedCompile(source, flags, reason);
+        if (!regex) return Undefined(env);
+        // 越过文本末尾的起点与 JS 一样什么都找不到，next 仍是这个起点。
+        const double cap = 2147483647.0;
+        const size_t start = static_cast<size_t>(std::min(from, cap));
+        const size_t accept = static_cast<size_t>(std::min(acceptEnd, cap));
+        const int64_t deadline = jsregex::NowMs() + BudgetToMs(budgetMs);
+        std::vector<int32_t> ranges;
+        size_t next = 0;
+        std::string error;
+        jsregex::ReplaceStatus status = regex->FindRanges(subject, start, accept, deadline, ranges, next, error);
+        if (status == jsregex::ReplaceStatus::kTimeout) return Null(env);
+        if (status != jsregex::ReplaceStatus::kOk) return Undefined(env);
+
+        const size_t count = ranges.size() + 1;
+        void* bytes = nullptr;
+        napi_value buffer = nullptr;
+        napi_value result = nullptr;
+        if (napi_create_arraybuffer(env, count * sizeof(int32_t), &bytes, &buffer) != napi_ok || !bytes ||
+            napi_create_typedarray(env, napi_int32_array, count, buffer, 0, &result) != napi_ok) {
+            return Undefined(env);
+        }
+        int32_t* values = static_cast<int32_t*>(bytes);
+        values[0] = static_cast<int32_t>(next);
+        if (!ranges.empty()) std::memcpy(values + 1, ranges.data(), ranges.size() * sizeof(int32_t));
+        return result;
+    } catch (...) {
+        return Undefined(env);
+    }
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"supports", nullptr, Supports, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"replace", nullptr, Replace, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"find", nullptr, Find, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

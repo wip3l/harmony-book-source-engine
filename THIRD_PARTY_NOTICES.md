@@ -46,7 +46,7 @@
 
 ## PCRE2
 
-- 组件：PCRE2 正则表达式库 10.49（源码位于 `sourceengine/src/main/cpp/third_party/pcre2/`，库源码未修改，另写 config.h，只编译 16 位库，不含即时编译）
+- 组件：PCRE2 正则表达式库 10.49（源码位于 `sourceengine/src/main/cpp/third_party/pcre2/`，另写 config.h，只编译 16 位库，不含即时编译；`pcre2_compile.c` 改了一处：先行断言给出的首字符与必须出现的字符只差大小写时不再当作首字符，否则只有一个字符的命中会被跳过，改动处有注释）
 - 上游项目：https://github.com/PCRE2Project/pcre2
 - 许可证：BSD-3-Clause WITH PCRE2-exception
 - 版权所有：Copyright (c) 1997-2007 University of Cambridge；Copyright (c) 2007-2024 Philip Hazel

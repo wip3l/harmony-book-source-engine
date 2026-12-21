@@ -586,7 +586,12 @@ class Parser {
       if (!optionalOnce) return Fail("quantified expression can match empty");
     }
     if (max > 1) {
-      // JS 每一轮开始时清空量词内部的捕获组，PCRE2 保留上一轮的值；量词所作用的那个组本身不受影响。
+      // 组里引用它自己（(\1x){2}）：JS 每一轮开始时连它一起清空，引用到的是空；PCRE2 引用到的是上一轮的值。
+      if (ownGroup >= 0 &&
+          std::find(atomInfo.backrefs.begin(), atomInfo.backrefs.end(), ownGroup) != atomInfo.backrefs.end()) {
+        return Fail("backreference to its own group inside a repeated group");
+      }
+      // JS 每一轮开始时清空量词内部的捕获组，PCRE2 保留上一轮的值；量词所作用的那个组本身在循环外看都是最后一轮的值。
       for (int group : atomInfo.captures) {
         if (group != ownGroup && group >= 0 && group < static_cast<int>(repeated_.size())) repeated_[group] = true;
       }
@@ -1275,39 +1280,100 @@ ReplaceStatus Regex::Replace(std::u16string_view subject, std::u16string_view re
   return replacer.Run(subject, deadlineMs, out, error);
 }
 
+Regex::Matcher::Matcher(const Regex& regex) : regex_(regex) {
+  const Impl& impl = *regex.impl_;
+  data_ = pcre2_match_data_create_from_pattern_16(impl.code, nullptr);
+  // 各自一份匹配上下文：回溯上限要按本次的剩余时间调高，编译好的规则在线程间共用、不能改。
+  context_ = pcre2_match_context_copy_16(impl.matchContext);
+  matchLimit_ = kMatchLimit;
+}
+
+Regex::Matcher::~Matcher() {
+  if (data_) pcre2_match_data_free_16(static_cast<pcre2_match_data_16*>(data_));
+  if (context_) pcre2_match_context_free_16(static_cast<pcre2_match_context_16*>(context_));
+}
+
+ReplaceStatus Regex::Matcher::Next(std::u16string_view subject, size_t position, int64_t deadlineMs, bool& found,
+                                   std::string& error) {
+  found = false;
+  pcre2_match_data_16* data = static_cast<pcre2_match_data_16*>(data_);
+  pcre2_match_context_16* context = static_cast<pcre2_match_context_16*>(context_);
+  if (!data || !context) {
+    error = "out of memory";
+    return ReplaceStatus::kTimeout;
+  }
+  const PCRE2_SPTR16 text = reinterpret_cast<PCRE2_SPTR16>(subject.data());
+  const size_t length = subject.size();
+  while (true) {
+    const int64_t callStartedAt = NowMs();
+    int rc = pcre2_match_16(regex_.impl_->code, text, length, position, 0, data, context);
+    if (rc == PCRE2_ERROR_NOMATCH) return ReplaceStatus::kOk;
+    if (rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT) {
+      // 某个起点回溯超过了上限。ArkTS 只按时间放弃，这里也一样：按这次的速度估出剩余时间里还能走多少步，
+      // 调高上限从同一位置重来一次；剩余时间不够多走、或调高后仍超限（时间也就用完了），才按超时处理。
+      const int64_t now = NowMs();
+      const int64_t remaining = deadlineMs - now;
+      const uint64_t elapsed = static_cast<uint64_t>(std::max<int64_t>(1, now - callStartedAt));
+      const uint64_t affordable = remaining > 0 ? matchLimit_ * static_cast<uint64_t>(remaining) / elapsed : 0;
+      if (affordable <= matchLimit_ || matchLimit_ >= kMaxMatchLimit) {
+        error = "match limit";
+        return ReplaceStatus::kTimeout;
+      }
+      matchLimit_ = static_cast<uint32_t>(std::min<uint64_t>(affordable, kMaxMatchLimit));
+      pcre2_set_match_limit_16(context, matchLimit_);
+      pcre2_set_depth_limit_16(context, matchLimit_);
+      continue;
+    }
+    if (rc == PCRE2_ERROR_HEAPLIMIT || rc == PCRE2_ERROR_NOMEMORY) {
+      error = "match memory limit";
+      return ReplaceStatus::kTimeout;
+    }
+    if (rc <= 0) {
+      error = "pcre2 match error " + std::to_string(rc);
+      return ReplaceStatus::kUnsupported;
+    }
+    const PCRE2_SIZE* ovector = pcre2_get_ovector_pointer_16(data);
+    if (ovector[0] < position || ovector[1] < ovector[0] || ovector[1] > length) {
+      error = "unexpected match bounds";
+      return ReplaceStatus::kUnsupported;
+    }
+    groups_ = rc;
+    start_ = ovector[0];
+    end_ = ovector[1];
+    found = true;
+    return ReplaceStatus::kOk;
+  }
+}
+
+bool Regex::Matcher::Group(int group, size_t& start, size_t& end) const {
+  if (group < 0 || group >= groups_) return false;
+  const PCRE2_SIZE* ovector = pcre2_get_ovector_pointer_16(static_cast<pcre2_match_data_16*>(data_));
+  PCRE2_SIZE groupStart = ovector[2 * group];
+  PCRE2_SIZE groupEnd = ovector[2 * group + 1];
+  if (groupStart == PCRE2_UNSET || groupEnd == PCRE2_UNSET || groupEnd < groupStart) return false;
+  start = groupStart;
+  end = groupEnd;
+  return true;
+}
+
 Regex::Replacer::Replacer(const Regex& regex, std::u16string_view replacement)
-    : regex_(regex), replacement_(replacement) {
+    : regex_(regex), replacement_(replacement), matcher_(regex) {
   const Impl& impl = *regex.impl_;
   plain_ = replacement.find(u'$') == std::u16string_view::npos;
   if (!plain_) {
     pieces_ = ParseReplacement(replacement, impl.groupCount, impl.namedGroups,
                                [&](std::u16string_view name) { return impl.NamedGroup(name); });
   }
-  data_ = pcre2_match_data_create_from_pattern_16(impl.code, nullptr);
-  // 各自一份匹配上下文：回溯上限要按本次的剩余时间调高（见 Run），编译好的规则在线程间共用、不能改。
-  context_ = pcre2_match_context_copy_16(impl.matchContext);
-  matchLimit_ = kMatchLimit;
 }
 
-Regex::Replacer::~Replacer() {
-  if (data_) pcre2_match_data_free_16(static_cast<pcre2_match_data_16*>(data_));
-  if (context_) pcre2_match_context_free_16(static_cast<pcre2_match_context_16*>(context_));
-}
+Regex::Replacer::~Replacer() = default;
 
 ReplaceStatus Regex::Replacer::Run(std::u16string_view subject, int64_t deadlineMs, std::u16string& out,
                                    std::string& error) {
-  const Impl& impl = *regex_.impl_;
   const std::u16string_view replacement = replacement_;
   const bool plainReplacement = plain_;
   const std::vector<Piece>& pieces = pieces_;
-  pcre2_match_data_16* data = static_cast<pcre2_match_data_16*>(data_);
-  pcre2_match_context_16* context = static_cast<pcre2_match_context_16*>(context_);
   out.clear();
-  if (!data || !context) {
-    error = "out of memory";
-    return ReplaceStatus::kTimeout;
-  }
-  const PCRE2_SPTR16 text = reinterpret_cast<PCRE2_SPTR16>(subject.data());
   const size_t length = subject.size();
   size_t last = 0;
   size_t position = 0;
@@ -1318,44 +1384,11 @@ ReplaceStatus Regex::Replacer::Run(std::u16string_view subject, int64_t deadline
       status = ReplaceStatus::kTimeout;
       break;
     }
-    const int64_t callStartedAt = NowMs();
-    int rc = pcre2_match_16(impl.code, text, length, position, 0, data, context);
-    if (rc == PCRE2_ERROR_NOMATCH) break;
-    if (rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT) {
-      // 某个起点回溯超过了上限。ArkTS 只按时间放弃，这里也一样：按这次的速度估出剩余时间里还能走多少步，
-      // 调高上限从同一位置重来一次；剩余时间不够多走、或调高后仍超限（时间也就用完了），才按超时处理。
-      const int64_t now = NowMs();
-      const int64_t remaining = deadlineMs - now;
-      const uint64_t elapsed = static_cast<uint64_t>(std::max<int64_t>(1, now - callStartedAt));
-      const uint64_t affordable = remaining > 0 ? matchLimit_ * static_cast<uint64_t>(remaining) / elapsed : 0;
-      if (affordable <= matchLimit_ || matchLimit_ >= kMaxMatchLimit) {
-        error = "match limit";
-        status = ReplaceStatus::kTimeout;
-        break;
-      }
-      matchLimit_ = static_cast<uint32_t>(std::min<uint64_t>(affordable, kMaxMatchLimit));
-      pcre2_set_match_limit_16(context, matchLimit_);
-      pcre2_set_depth_limit_16(context, matchLimit_);
-      continue;
-    }
-    if (rc == PCRE2_ERROR_HEAPLIMIT || rc == PCRE2_ERROR_NOMEMORY) {
-      error = "match memory limit";
-      status = ReplaceStatus::kTimeout;
-      break;
-    }
-    if (rc <= 0) {
-      error = "pcre2 match error " + std::to_string(rc);
-      status = ReplaceStatus::kUnsupported;
-      break;
-    }
-    const PCRE2_SIZE* ovector = pcre2_get_ovector_pointer_16(data);
-    size_t start = ovector[0];
-    size_t end = ovector[1];
-    if (start < position || end < start || end > length) {
-      error = "unexpected match bounds";
-      status = ReplaceStatus::kUnsupported;
-      break;
-    }
+    bool found = false;
+    status = matcher_.Next(subject, position, deadlineMs, found, error);
+    if (status != ReplaceStatus::kOk || !found) break;
+    const size_t start = matcher_.start();
+    const size_t end = matcher_.end();
     out.append(subject.data() + last, start - last);
     if (plainReplacement) {
       out.append(replacement.data(), replacement.size());
@@ -1374,15 +1407,14 @@ ReplaceStatus Regex::Replacer::Run(std::u16string_view subject, int64_t deadline
           case 3:
             out.append(subject.data() + end, length - end);
             break;
-          case 4:
-            if (piece.group < rc) {
-              PCRE2_SIZE groupStart = ovector[2 * piece.group];
-              PCRE2_SIZE groupEnd = ovector[2 * piece.group + 1];
-              if (groupStart != PCRE2_UNSET && groupEnd != PCRE2_UNSET && groupEnd >= groupStart) {
-                out.append(subject.data() + groupStart, groupEnd - groupStart);
-              }
+          case 4: {
+            size_t groupStart = 0;
+            size_t groupEnd = 0;
+            if (matcher_.Group(piece.group, groupStart, groupEnd)) {
+              out.append(subject.data() + groupStart, groupEnd - groupStart);
             }
             break;
+          }
           default:
             break;
         }
@@ -1402,6 +1434,46 @@ ReplaceStatus Regex::Replacer::Run(std::u16string_view subject, int64_t deadline
   }
   if (last < length) out.append(subject.data() + last, length - last);
   return ReplaceStatus::kOk;
+}
+
+ReplaceStatus Regex::FindRanges(std::u16string_view subject, size_t from, size_t acceptEnd, int64_t deadlineMs,
+                                std::vector<int32_t>& ranges, size_t& next, std::string& error) const {
+  ranges.clear();
+  next = from;
+  if (!SubjectSupported(subject, error)) return ReplaceStatus::kUnsupported;
+  if (subject.size() > static_cast<size_t>(INT32_MAX) - 1) {
+    error = "text too long";
+    return ReplaceStatus::kUnsupported;
+  }
+  Matcher matcher(*this);
+  const size_t length = subject.size();
+  size_t position = from;
+  uint32_t attempts = 0;
+  // 与 JS 相同：lastIndex 超过文本长度时 exec 不再找；空命中后 lastIndex 往后挪一个码元。
+  while (position <= length) {
+    if ((++attempts & 63) == 0 && NowMs() > deadlineMs) return ReplaceStatus::kTimeout;
+    bool found = false;
+    ReplaceStatus status = matcher.Next(subject, position, deadlineMs, found, error);
+    if (status != ReplaceStatus::kOk) {
+      ranges.clear();
+      return status;
+    }
+    if (!found) break;
+    const size_t start = matcher.start();
+    const size_t end = matcher.end();
+    if (start >= acceptEnd) break;
+    if (end > start) {
+      ranges.push_back(static_cast<int32_t>(start));
+      ranges.push_back(static_cast<int32_t>(end));
+      next = end;
+      position = end;
+    } else {
+      next = start + 1;
+      if (start >= length) break;
+      position = start + 1;
+    }
+  }
+  return NowMs() > deadlineMs ? ReplaceStatus::kTimeout : ReplaceStatus::kOk;
 }
 
 ReplaceStatus BudgetedReplace(const Regex& regex, std::u16string_view text, std::u16string_view replacement,

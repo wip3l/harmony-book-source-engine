@@ -6,8 +6,8 @@
 // - u、v 标志；八进制转义与指向不存在分组的 \N；分组名里的转义；同名分组；(?i:) 这类局部标志；
 // - 量词后跟在断言上；可以匹配空串、且还有可选轮次的量词（JS 让空的那一轮失败，PCRE2 让循环结束），
 //   只可选一次、里面没有别的捕获组的 (\W*)? 这类除外；
-// - 被 \N 引用、又套在可重复多次的量词里面的捕获组（JS 每轮清空，PCRE2 保留上一轮的值）；替换串引用这类分组时
-//   由 ReplacementSupported 拒绝；
+// - 被 \N 引用、又套在可重复多次的量词里面的捕获组（JS 每轮清空，PCRE2 保留上一轮的值），可重复的组里引用它自己；
+//   替换串引用这类分组时由 ReplacementSupported 拒绝；
 // - 含捕获组或反向引用、或长度没有上限的后行断言；
 // - 忽略大小写、而正文里有两边大小写规则不同的少数字母（Å 符号、ẞ、带下加 iota 的希腊字母等）时，这一次替换。
 //
@@ -63,8 +63,47 @@ class Regex {
   ReplaceStatus Replace(std::u16string_view subject, std::u16string_view replacement, int64_t deadlineMs,
                         std::u16string& out, std::string& error) const;
 
+  /**
+   * 等同带 g 的 JS 正则从 lastIndex = from 起反复 exec（阅读页强调规则的 ReaderRegexRuleHits.regexRanges）：
+   * 起点在 acceptEnd 之前的命中依次处理，非空命中的 [起, 止) 放进 ranges；next 是之后该从哪接着找——最后一处
+   * 非空命中的终点、空命中的下一个位置，一处都没有时是 from。超过截止时间返回 kTimeout。
+   */
+  ReplaceStatus FindRanges(std::u16string_view subject, size_t from, size_t acceptEnd, int64_t deadlineMs,
+                           std::vector<int32_t>& ranges, size_t& next, std::string& error) const;
+
   /** 翻译后交给 PCRE2 的写法，测试用。 */
   const std::u16string& Translated() const;
+
+  /**
+   * 在同一条规则上一次次找下一处命中。匹配缓冲只分配一次；回溯上限从 1000 万步起，某个起点超过时按剩余时间放宽
+   * 后重试（与 ArkTS 一样只按时间放弃），放宽后的上限沿用到之后的查找。
+   */
+  class Matcher {
+   public:
+    explicit Matcher(const Regex& regex);
+    ~Matcher();
+    Matcher(const Matcher&) = delete;
+    Matcher& operator=(const Matcher&) = delete;
+    /**
+     * 从 position 起找下一处命中。找到时 found 为 true，start()/end()/Group() 可用；没有命中时 found 为 false；
+     * 两种情况都返回 kOk。超过截止时间或匹配内存上限返回 kTimeout，PCRE2 报错返回 kUnsupported。
+     */
+    ReplaceStatus Next(std::u16string_view subject, size_t position, int64_t deadlineMs, bool& found,
+                       std::string& error);
+    size_t start() const { return start_; }
+    size_t end() const { return end_; }
+    /** 第 group 组上一次的范围；没有参与匹配时返回 false。 */
+    bool Group(int group, size_t& start, size_t& end) const;
+
+   private:
+    const Regex& regex_;
+    void* data_ = nullptr;
+    void* context_ = nullptr;
+    uint32_t matchLimit_ = 0;
+    int groups_ = 0;
+    size_t start_ = 0;
+    size_t end_ = 0;
+  };
 
   /** 同一条替换串反复用于多段文本（按行替换）时，替换串只拆一次、匹配缓冲只分配一次。 */
   class Replacer {
@@ -80,9 +119,7 @@ class Regex {
     std::u16string_view replacement_;
     bool plain_ = true;
     std::vector<ReplacementPiece> pieces_;
-    void* data_ = nullptr;
-    void* context_ = nullptr;
-    uint32_t matchLimit_ = 0;
+    Matcher matcher_;
   };
 
  private:
