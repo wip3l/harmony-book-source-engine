@@ -2340,6 +2340,18 @@ export class AnalyzeRule {
     return this.rootTags;
   }
 
+  /**
+   * 内容与 other 相同时共用它的整页标签表：同一页上逐个字段新建解析器时，不必每个字段重扫一遍整页。
+   * 表只由内容决定；变量、脚本状态和其他设置仍各用各的。
+   */
+  sharePageTags(other: AnalyzeRule | null): AnalyzeRule {
+    if (other !== null && this.rootTags === null && other.rootTags !== null &&
+      other.content.length === this.content.length && other.content === this.content) {
+      this.rootTags = other.rootTags;
+    }
+    return this;
+  }
+
   /** 缩小候选用的词：有 id 用 id，否则用最长的 class。 */
   private static attrNeedle(parsed: ParsedSimpleSelector): string {
     if (parsed.id) return parsed.id;

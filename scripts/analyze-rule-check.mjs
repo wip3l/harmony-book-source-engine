@@ -92,7 +92,7 @@ const run = (AnalyzeRule, RuleExecutionTarget) => {
   return out;
 };
 
-const mods = await loadAnalyzeRule();
+const mods = await loadAnalyzeRule(['core/nativesource/NativeSourceService.ts']);
 try {
   const { AnalyzeRule, RuleExecutionTarget } = mods;
   const first = run(AnalyzeRule, RuleExecutionTarget);
@@ -493,6 +493,79 @@ try {
   }
   const detailTiming = `${(detail.length / 1048576).toFixed(1)} MB 详情页十个字段：逐字段扫描 ${scanned.ms.toFixed(0)} ms，` +
     `共用开始标签表 ${indexed.ms.toFixed(0)} ms；${ownTextTiming}`;
+
+  // 4) 每个字段新建一个解析器、只共用整页标签表（原生书源的取法）：取值与各建各的相同；内容不同时不得共用。
+  const ruleOnce = (html, rule, before) => {
+    const analyzer = new AnalyzeRule(html, BASE_URL).enableChainedReplacements().sharePageTags(before);
+    return { analyzer, value: analyzer.getString(rule) };
+  };
+  let before = null;
+  let table = null;
+  for (const rule of detailRules) {
+    const one = ruleOnce(detail, rule, before);
+    assertions++;
+    if (one.value !== ruleOnce(detail, rule, null).value) throw new Error(`共用整页标签表后取值变了：${rule}`);
+    if (table === null) table = one.analyzer.rootTags;
+    assertions++;
+    if (table === null || one.analyzer.rootTags !== table) throw new Error(`同一页的字段没有共用整页标签表：${rule}`);
+    before = one.analyzer;
+  }
+  // 长度相同、标签位置不同的另一页：误用上一页的表就会取错。
+  const swapped = detail.replace('<h1>某书</h1><p class="author">', '<p class="author"><h1>某书</h1>');
+  assertions++;
+  if (swapped.length !== detail.length || swapped === detail) throw new Error('对照页构造不对');
+  for (const rule of detailRules) {
+    const other = ruleOnce(swapped, rule, before);
+    assertions++;
+    if (other.analyzer.rootTags === table || other.value !== ruleOnce(swapped, rule, null).value) {
+      throw new Error(`内容不同的页共用了标签表：${rule}`);
+    }
+  }
+
+  // 5) 原生书源取一次详情、一章正文：整页上的各个字段走的确实是同一张标签表。
+  const { NativeSourceService } = await mods.load('core/nativesource/NativeSourceService.ts');
+  const { AnalyzeUrl } = await mods.load('core/rule/AnalyzeUrl.ts');
+  const { Book, BookChapter } = await mods.load('model/data/Book.ts');
+  const chapterPage = `<html><body>${filler.substring(0, 20000)}</p></div><div id="content"><p>第一段</p><p>第二段</p></div>` +
+    '<a id="next" href="">没有了</a></body></html>';
+  AnalyzeUrl.prototype.fetch = async (url) => ({
+    success: true, statusCode: 200, statusCodeAvailable: true, body: url.includes('/c/') ? chapterPage : detail,
+    finalUrl: url, url, headers: {}, headersAvailable: true
+  });
+  const nativeSource = NativeSourceService.importObject({
+    sourceFormat: 'native', version: 1, name: '共用', url: 'https://www.example.com',
+    search: { url: '/s', list: '.item', fields: { name: '.t@text', bookUrl: 'a@href' } },
+    detail: { fields: { name: '#info h1@text', author: '.author a@text', intro: '.intro@text', kind: 'class.kind@text',
+      status: 'class.status@text', lastChapter: 'a.last@text', wordCount: "= sel('#info h1@text')" } },
+    toc: { list: 'a.last', fields: { title: 'text', url: 'href' } },
+    content: { text: '#content p@text', nextUrl: '#next@href' }
+  });
+  const share = AnalyzeRule.prototype.sharePageTags;
+  const seen = [];
+  AnalyzeRule.prototype.sharePageTags = function (other) { seen.push(this); return share.call(this, other); };
+  try {
+    const book = new Book();
+    book.bookUrl = 'https://www.example.com/b/1';
+    await NativeSourceService.getBookInfo(nativeSource, {}, book);
+    assertions += 2;
+    if (book.name !== '某书' || book.author !== '甲' || book.intro !== '简介' || book.latestChapterTitle !== '第九章') {
+      throw new Error(`原生书源详情取值不对：${JSON.stringify([book.name, book.author, book.intro, book.latestChapterTitle])}`);
+    }
+    if (seen.length < 7 || new Set(seen.map((one) => one.rootTags)).size !== 1 || seen[0].rootTags === null) {
+      throw new Error(`原生书源详情页的字段没有共用整页标签表：取值 ${seen.length} 次`);
+    }
+    seen.length = 0;
+    const chapter = new BookChapter();
+    chapter.url = 'https://www.example.com/c/1';
+    const content = await NativeSourceService.getContent(nativeSource, {}, book, chapter, () => false);
+    assertions += 2;
+    if (content.text !== '第一段\n第二段') throw new Error(`原生书源正文取值不对：${JSON.stringify(content.text)}`);
+    if (seen.length < 2 || new Set(seen.map((one) => one.rootTags)).size !== 1 || seen[0].rootTags === null) {
+      throw new Error(`原生书源正文页的规则没有共用整页标签表：取值 ${seen.length} 次`);
+    }
+  } finally {
+    AnalyzeRule.prototype.sharePageTags = share;
+  }
 
   // HTML 目录取字段耗时（参考值，不做断言）。
   const timings = [];

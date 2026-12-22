@@ -273,10 +273,22 @@ class NativeHost implements NativeRunnerHost {
   }
 
   select(content: string, rule: string, baseUrl: string, list: boolean): string[] {
-    const analyzer = new AnalyzeRule(content, baseUrl).enableChainedReplacements();
+    const analyzer = this.pageAnalyzer(content, baseUrl);
     if (list) return analyzer.getStringList(rule);
     const value = analyzer.getString(rule);
     return value ? [value] : [];
+  }
+
+  /** 上一次在整页上取值的解析器，只用来把它的整页标签表交给下一个字段（详情页十来个字段都在同一页上取）。 */
+  private pageBefore: AnalyzeRule | null = null;
+
+  private pageAnalyzer(content: string, baseUrl: string): AnalyzeRule {
+    const analyzer = new AnalyzeRule(content, baseUrl).enableChainedReplacements();
+    // 列表里的单个条目很短，用不上整页的表，也不该把上一页换掉。
+    if (content.length < AnalyzeRule.rootIndexMinLength) return analyzer;
+    analyzer.sharePageTags(this.pageBefore);
+    this.pageBefore = analyzer;
+    return analyzer;
   }
 
   scriptLibrary(code: string): NativeScriptLibrary {
@@ -409,7 +421,7 @@ class NativeHost implements NativeRunnerHost {
   }
 
   selectItems(content: string, rule: string, baseUrl: string): NativeValue[] {
-    const values = new AnalyzeRule(content, baseUrl).enableChainedReplacements().execute(rule, RuleExecutionTarget.ELEMENTS);
+    const values = this.pageAnalyzer(content, baseUrl).execute(rule, RuleExecutionTarget.ELEMENTS);
     return values.map((value: RuleValue): NativeValue => {
       if (value.kind === RuleValueKind.JSON) {
         if (value.objectValue !== null && value.objectValue !== undefined) return value.objectValue;
