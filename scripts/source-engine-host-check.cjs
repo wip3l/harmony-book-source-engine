@@ -19,7 +19,7 @@ const stubs = {
     const h = require('node:crypto').createHash(name.toLowerCase());
     return {updateSync: v => h.update(v.data),digestSync: () => ({data:h.digest()})};
   }}},
-  '@ohos.net.http': {}, '@ohos.data.preferences': {}, '@devzeng/quickjs': {}
+  '@ohos.net.http': {}, '@ohos.data.preferences': {}, '@devzeng/quickjs': {}, 'libhtmlquery.so': {}
 };
 function load(name) {
   if (stubs[name]) return stubs[name];
