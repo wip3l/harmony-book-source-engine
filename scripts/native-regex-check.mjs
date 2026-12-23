@@ -490,6 +490,14 @@ for (const [source, text] of [['(a+)+b', 'a'.repeat(40) + 'cb'], ['(a|aa)+c', 'a
   meta.push({ required: false, mustTimeout: true });
 }
 
+// 每个起点都慢、但都不超过回溯上限的：一次调用会把整段的起点试完，也要在时间预算处停下。
+for (const [source, text] of [['[^\\n]+[^\\n]+(?:Z|Q)', '中'.repeat(2000)]]) {
+  jobs.push({ ...makeJob(source, 'g', '', text), budgetMs: 300 });
+  meta.push({ required: false, mustTimeout: true });
+  jobs.push({ ...makeFind(source, 'g', text), budgetMs: 300 });
+  meta.push({ required: false, mustTimeout: true });
+}
+
 // 单个起点回溯超过初始上限、但在时间预算内能做完的：原生要按剩余时间放宽上限做完，结果与 JS 相同。
 // 三个 .* 在一行上的回溯是立方级（这里约 8000 万步），没有固定的必需字符可以提前排除。
 for (const [source, text] of [['a.*.*.*(?:q!|q\\?x)', 'a' + 'b'.repeat(800) + 'q?'],

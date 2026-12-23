@@ -181,7 +181,8 @@ class ElementSpanIndex {
     while (lt >= 0) {
       let next = lt + 1;
       if (html.startsWith('!--', next)) {
-        const close = this.indexAfter('-->', lt + 4);
+        // 从“<!”后面找起：`<!-->`、`<!--->` 按 HTML 标准是已经结束的空注释。
+        const close = this.indexAfter('-->', lt + 2);
         if (close >= 0) next = close + 3;
       } else {
         const closing = html.charCodeAt(next) === 47;

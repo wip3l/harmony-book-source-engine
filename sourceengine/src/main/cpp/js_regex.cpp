@@ -30,6 +30,11 @@ constexpr int kMaxNesting = 200;
 constexpr uint32_t kMatchLimit = 10000000;
 /** 按剩余时间调高回溯上限时的封顶（单个起点）。 */
 constexpr uint32_t kMaxMatchLimit = 2000000000;
+/** 一次 pcre2_match 最多试多少个起点：从 kFirstWindow 起按用时放大或缩小，见 Matcher::Next。 */
+constexpr size_t kFirstWindow = 8;
+constexpr size_t kMaxWindow = 65536;
+constexpr int64_t kWindowFastMs = 5;
+constexpr int64_t kWindowSlowMs = 20;
 constexpr uint32_t kHeapLimitKiB = 20 * 1024;
 /** 首字符检查（见 Parser::WantsFirstGuard）只在可能的首字符不超过这么多个码元时加。 */
 constexpr uint32_t kMaxGuardCoverage = 0x2000;
@@ -1120,7 +1125,8 @@ std::shared_ptr<const Regex> Regex::Compile(std::u16string_view source, std::str
   impl->groupNames = parser.groupNames();
   impl->repeated = parser.repeated();
 
-  uint32_t options = PCRE2_MATCH_UNSET_BACKREF | PCRE2_NEVER_UTF | PCRE2_NEVER_BACKSLASH_C;
+  uint32_t options =
+      PCRE2_USE_OFFSET_LIMIT | PCRE2_MATCH_UNSET_BACKREF | PCRE2_NEVER_UTF | PCRE2_NEVER_BACKSLASH_C;
   uint32_t extra = PCRE2_EXTRA_NEVER_CALLOUT;
   if (ignoreCase) {
     // 大小写按 Unicode 规则折叠（JS 非 u 模式也认非 ASCII 字母的大小写），但 ASCII 与非 ASCII 不互认（ſ≠s、K≠k），
@@ -1304,10 +1310,30 @@ ReplaceStatus Regex::Matcher::Next(std::u16string_view subject, size_t position,
   }
   const PCRE2_SPTR16 text = reinterpret_cast<PCRE2_SPTR16>(subject.data());
   const size_t length = subject.size();
+  // PCRE2 的回溯上限是按起点算的：每个起点都很慢、又都不超限时，一次调用会把整段的起点试完才返回，几千字的一行就能
+  // 超出预算几十倍。所以一次只试一小段起点（命中可以越过这一段，前后文也照常看得到），没命中就看一次截止时间再往后试。
+  size_t window = kFirstWindow;
   while (true) {
     const int64_t callStartedAt = NowMs();
+    const size_t lastStart = length - position > window ? position + window : length;
+    pcre2_set_offset_limit_16(context, lastStart);
     int rc = pcre2_match_16(regex_.impl_->code, text, length, position, 0, data, context);
-    if (rc == PCRE2_ERROR_NOMATCH) return ReplaceStatus::kOk;
+    if (rc == PCRE2_ERROR_NOMATCH) {
+      if (lastStart >= length) return ReplaceStatus::kOk;
+      const int64_t now = NowMs();
+      if (now > deadlineMs) {
+        error = "deadline";
+        return ReplaceStatus::kTimeout;
+      }
+      const int64_t took = now - callStartedAt;
+      if (took > kWindowSlowMs) {
+        window = std::max<size_t>(1, window / 4);
+      } else if (took < kWindowFastMs) {
+        window = std::min(window * 2, kMaxWindow);
+      }
+      position = lastStart + 1;
+      continue;
+    }
     if (rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT) {
       // 某个起点回溯超过了上限。ArkTS 只按时间放弃，这里也一样：按这次的速度估出剩余时间里还能走多少步，
       // 调高上限从同一位置重来一次；剩余时间不够多走、或调高后仍超限（时间也就用完了），才按超时处理。
