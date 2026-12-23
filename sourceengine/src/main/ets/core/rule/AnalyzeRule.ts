@@ -59,6 +59,39 @@ function isJsWhitespaceCode(code: number): boolean {
     code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
 }
 
+/**
+ * 结束标签省略时会让 <p> 自动结束的标签（开始、结束标签都算）：HTML 规定 <p> 里放不下这些块级元素，
+ * 遇到它们的开始标签 <p> 就结束；遇到结束标签则是外层容器收尾，<p> 也跟着结束。
+ */
+const PARAGRAPH_BREAK_TAGS: Set<string> = new Set<string>([
+  'address', 'article', 'aside', 'blockquote', 'body', 'caption', 'center', 'dd', 'details', 'dialog', 'dir', 'div', 'dl',
+  'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr',
+  'html', 'li', 'main', 'menu', 'nav', 'ol', 'pre', 'search', 'section', 'summary', 'table', 'tbody', 'td', 'tfoot', 'th',
+  'thead', 'tr', 'ul'
+]);
+
+/** pos 在标签名之后；返回标签末尾“>”之后的位置，没有“>”时返回 -1。属性值引号里的“>”不算，引号不成对时按第一个“>”。 */
+function tagEndAfterName(html: string, pos: number): number {
+  let at = pos;
+  while (at < html.length) {
+    const code = html.charCodeAt(at);
+    if (code === 62) return at + 1;
+    at++;
+    if (code !== 61) continue;
+    while (at < html.length && isJsWhitespaceCode(html.charCodeAt(at))) at++;
+    const quote = html.charCodeAt(at);
+    if (quote !== 34 && quote !== 39) continue;
+    const close = html.indexOf(quote === 34 ? '"' : "'", at + 1);
+    const next = close < 0 ? 0 : html.charCodeAt(close + 1);
+    if (next !== 62 && next !== 47 && !isJsWhitespaceCode(next)) {
+      const gt = html.indexOf('>', pos);
+      return gt < 0 ? -1 : gt + 1;
+    }
+    at = close + 1;
+  }
+  return -1;
+}
+
 /** 从开始标签往后数同名标签的深度，数到 0 处为止；没有配对的结束标签时只取开始标签。 */
 function sliceElementByDepth(html: string, startIndex: number, startTag: string, tag: string): string {
   if (isVoidHtmlTag(tag.toLowerCase())) return startTag;
@@ -80,6 +113,7 @@ function sliceElementByDepth(html: string, startIndex: number, startTag: string,
  * 同一标签切过 DIRECT_LIMIT 个以后，整段只扫一遍、用栈给每个开始标签配上结束位置，之后查表。
  * 栈配对与数深度结果相同：某个开始标签被弹出的那一处，正是从它往后数深度归零的那一处。
  * 表里查不到的位置（自闭合的开始标签、扫描起点对不上）仍按深度数。
+ * <p> 不能嵌套，不数深度，单独按 paragraphEnd 切。
  */
 class ElementSpanIndex {
   private static readonly DIRECT_LIMIT: number = 4;
@@ -90,14 +124,21 @@ class ElementSpanIndex {
   /** 一遍配好的全部标签（键为小写标签名），见 pairAllTags；没建时为 null。 */
   private allEnds: Map<string, Map<number, number>> | null = null;
   private static readonly NO_ENDS: Map<number, number> = new Map<number, number>();
+  /** 查找词 → 从这个位置往后已经没有它，见 indexAfter。 */
+  private readonly missingFrom: Map<string, number> = new Map<string, number>();
 
   constructor(html: string) {
     this.html = html;
   }
 
+  /** 切出整元素。<p> 省略了结束标签时补上，后面取直接子元素、自身文字都靠首尾标签成对。 */
   slice(startIndex: number, startTag: string, tag: string): string {
     const lower = tag.toLowerCase();
     if (isVoidHtmlTag(lower)) return startTag;
+    if (lower === 'p') {
+      const end = this.paragraphEnd(startIndex + startTag.length);
+      return end < 0 ? this.html.substring(startIndex, -end) + '</p>' : this.html.substring(startIndex, end);
+    }
     if (!startTag.endsWith('/>')) {
       const table = this.tableFor(lower, tag);
       if (table) {
@@ -108,10 +149,11 @@ class ElementSpanIndex {
     return sliceElementByDepth(this.html, startIndex, startTag, tag);
   }
 
-  /** slice 切出的元素在整段里的结束位置；不切字符串，供只需判断范围的地方先筛掉大多数元素。 */
+  /** slice 切出的元素在整段里的结束位置（不含补上的 </p>）；不切字符串，供只需判断范围的地方先筛掉大多数元素。 */
   endOf(startIndex: number, startTag: string, tag: string): number {
     const lower = tag.toLowerCase();
     if (isVoidHtmlTag(lower)) return startIndex + startTag.length;
+    if (lower === 'p') return Math.abs(this.paragraphEnd(startIndex + startTag.length));
     // 要逐个元素问结束位置的地方会碰到页面上几乎所有标签名，逐个标签名各扫一遍正则在方舟上要几百毫秒。
     if (this.allEnds === null) this.allEnds = this.pairAllTags();
     if (!startTag.endsWith('/>')) {
@@ -122,6 +164,59 @@ class ElementSpanIndex {
       }
     }
     return startIndex + sliceElementByDepth(this.html, startIndex, startTag, tag).length;
+  }
+
+  /**
+   * <p> 的结束位置，from 是开始标签之后。HTML 里 <p> 不能套 <p>：遇到新的 <p>，前一个就结束了。若照普通标签数深度，
+   * `<p>甲<p>乙</p></p>` 的外层会连内层一起切出来，`@p@html` 就把乙取两遍；`<p>甲<p>乙</p>` 的外层配不上，甲又会丢掉。
+   * - 先遇到 </p>：到它为止，返回它之后的位置。中间夹着块级元素（如 <p><div>…</div></p>）也照样算在里面。
+   * - 先遇到新的 <p>，或到文末都没有 </p>：结束标签省略了，止于中间第一个 PARAGRAPH_BREAK_TAGS 标签，没有就止于新的 <p>
+   *   或文末。返回该位置的相反数（位置必大于 0）。
+   * 注释、脚本、样式和属性值里的“<p>”不算。每次最多扫到下一个 <p> 标签，几千个不闭合的段落也只相当于把整段扫一遍。
+   */
+  private paragraphEnd(from: number): number {
+    const html = this.html;
+    let broken = -1;
+    let lt = html.indexOf('<', from);
+    while (lt >= 0) {
+      let next = lt + 1;
+      if (html.startsWith('!--', next)) {
+        const close = this.indexAfter('-->', lt + 4);
+        if (close >= 0) next = close + 3;
+      } else {
+        const closing = html.charCodeAt(next) === 47;
+        const nameStart = closing ? next + 1 : next;
+        let pos = nameStart;
+        while (pos < html.length && isAsciiTagChar(html.charCodeAt(pos))) pos++;
+        const after = pos > nameStart && pos < html.length ? html.charCodeAt(pos) : 0;
+        if (after === 62 || after === 47 || isJsWhitespaceCode(after)) {
+          const name = html.substring(nameStart, pos).toLowerCase();
+          if (name === 'p' && after !== 47) {
+            const gt = html.indexOf('>', pos);
+            if (gt >= 0) return closing ? gt + 1 : -(broken >= 0 ? broken : lt);
+          } else if (broken < 0 && PARAGRAPH_BREAK_TAGS.has(name)) {
+            broken = lt;
+          }
+          const end = tagEndAfterName(html, pos);
+          if (end >= 0) next = end;
+          if (!closing && (name === 'script' || name === 'style')) {
+            const close = this.indexAfter(`</${name}`, next);
+            if (close >= 0) next = close;
+          }
+        }
+      }
+      lt = html.indexOf('<', next);
+    }
+    return -(broken >= 0 ? broken : html.length);
+  }
+
+  /** 与 html.indexOf(word, from) 相同，但记住查不到的起点：一页里很多个不闭合的注释时，不必每次都查到文末。 */
+  private indexAfter(word: string, from: number): number {
+    const missing = this.missingFrom.get(word);
+    if (missing !== undefined && from >= missing) return -1;
+    const at = this.html.indexOf(word, from);
+    if (at < 0) this.missingFrom.set(word, from);
+    return at;
   }
 
   private tableFor(lower: string, tag: string): Map<number, number> | undefined {
@@ -2715,9 +2810,11 @@ export class AnalyzeRule {
     const spans = new ElementSpanIndex(inner);
     let m: RegExpExecArray | null;
     while ((m = re.exec(inner)) !== null) {
-      children.push(spans.slice(m.index, m[0], m[1]));
+      const child = spans.slice(m.index, m[0], m[1]);
+      children.push(child);
       if (children.length > AnalyzeRule.MAX_LIST_RESULTS) break;
-      re.lastIndex = m.index + children[children.length - 1].length;
+      // <p> 切出来可能补了 </p>，比原文长，不能拿长度推算下一个子元素从哪里找起。
+      re.lastIndex = m[1].toLowerCase() === 'p' ? spans.endOf(m.index, m[0], m[1]) : m.index + child.length;
     }
     return children;
   }

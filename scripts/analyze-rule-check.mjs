@@ -184,7 +184,7 @@ try {
     }
   }
 
-  // 切整元素：结束标签省略、同名嵌套、自闭合、大小写混用时，结果与“从开始标签往后数深度”一致；
+  // 切整元素（<p> 除外，见下）：结束标签省略、同名嵌套、自闭合、大小写混用时，结果与“从开始标签往后数深度”一致；
   // 大页面里几千个不闭合的项不能每项都扫到文末（曾在目录页卡死主线程）。
   const sliceByDepth = (html, start, startTag, tag) => {
     const re = new RegExp(`<\\/?${tag}(?:\\s[^>]*)?>`, 'gi');
@@ -213,7 +213,7 @@ try {
     '<ul><li class="ch">一<li class="ch">二</li><li class="ch">三</li></ul><li class="ch">四',
     '<div class="ch">外<div class="ch">中<div class="ch">内</div></div><div class="ch">旁</div></div><div class="ch">尾',
     '<DIV class="ch">大写<div class="ch">小写</DIV></div><Li class="ch">x</LI><li class="ch"/>y</li>',
-    `${'<p class="ch">段'.repeat(12)}${'</p>'.repeat(5)}<span class="ch">s<span class="ch">t</span>`,
+    `${'<div class="ch">段'.repeat(12)}${'</div>'.repeat(5)}<span class="ch">s<span class="ch">t</span>`,
     `<dl>${Array.from({ length: 20 }, (_, i) => `<dd class="ch"><a href="/c/${i}">第${i}章</a>${i % 3 ? '</dd>' : ''}`).join('')}</dl>`,
   ];
   for (const html of tricky) {
@@ -243,6 +243,49 @@ try {
   assertions++;
   if (openList.ms > closedList.ms * 10 + 100) {
     throw new Error(`不闭合的大目录切元素太慢：${openList.ms.toFixed(0)} ms（闭合 ${closedList.ms.toFixed(0)} ms）`);
+  }
+
+  // <p> 不能嵌套：遇到新的 <p> 前一个就结束，省略的结束标签补上；先遇到 </p> 的照旧切到 </p>。预期值与 jsoup 的断开位置相同。
+  const intro = (review) => `<div class="s"><p class="btn"><a>开始阅读</a></p>${review}</div><div>页脚</div>`;
+  const button = '<p class="btn"><a>开始阅读</a></p>';
+  for (const [review, expected] of [
+    ['<p class="r">简介</p>', ['<p class="r">简介</p>']],
+    ['<p class="r"> <p>简介</p></p>', ['<p class="r"> </p>', '<p>简介</p>']],
+    ['<p class="r"><b>书名</b><p>简介</p></p>', ['<p class="r"><b>书名</b></p>', '<p>简介</p>']],
+    ['<P class="r">书名<p>简介', ['<P class="r">书名</p>', '<p>简介</p>']],
+    ['<p>甲<div>乙<p>丙</p></div>', ['<p>甲</p>', '<p>丙</p>']],
+    ['<p>甲<div>乙</div></p>', ['<p>甲<div>乙</div></p>']],
+    ['<p>甲<!-- <br><p> -->乙</p>', ['<p>甲<!-- <br><p> -->乙</p>', '<p> -->乙</p>']],
+    ['<p>甲<script>w("<p>")</script>乙</p>', ['<p>甲<script>w("<p>")</script>乙</p>', '<p>")</script>乙</p>']],
+    ['<p>甲<a title="</p>">乙</a>丙</p>', ['<p>甲<a title="</p>">乙</a>丙</p>']],
+    ['<p>甲<a title="x>乙</a></p><p class="y">丙</p>', ['<p>甲<a title="x>乙</a></p>', '<p class="y">丙</p>']],
+    ['<p>甲<p/>乙</p><pre>丙</pre>', ['<p>甲<p/>乙</p>']],
+  ]) {
+    for (const [mode, padding] of [['逐次扫描', ''], ['开始标签表', `<div>${'<i>x</i>'.repeat(1000)}</div>`]]) {
+      assertions++;
+      const html = intro(review) + padding;
+      const actual = new AnalyzeRule(html, BASE_URL).getStringList('.s@p@html');
+      if (JSON.stringify(actual) !== JSON.stringify([button, ...expected])) {
+        throw new Error(`<p> 切得不对（${mode}）：${review}\n  expected: ${JSON.stringify([button, ...expected])}\n  actual:   ${JSON.stringify(actual)}`);
+      }
+    }
+  }
+  const nested = '<div class="s"><p class="r"><b>书名</b><p><i>简介</i></p></p><p>尾</p></div>';
+  for (const [rule, expected] of [['p.r > b@text', '书名'], ['p.r@ownText', ''], ['.s > p > i@text', '简介'],
+    ['.s > p@text', '书名\n简介\n尾'], ['text.尾@html', '<p>尾</p>']]) {
+    assertions++;
+    const actual = new AnalyzeRule(nested, BASE_URL).getString(rule);
+    if (actual !== expected) throw new Error(`<p> 断开后取值不对：${rule} => ${JSON.stringify(actual)}，应为 ${JSON.stringify(expected)}`);
+  }
+  // 几万个不闭合的 <p>、不闭合的注释，也只相当于把整段扫一遍。
+  for (const [name, unit] of [['不闭合', '<p>段落'], ['不闭合的注释', '<p>段<!-- 落']]) {
+    const html = `<div class="s">${unit.repeat(40000)}</div>`;
+    const startedAt = performance.now();
+    const count = new AnalyzeRule(html, BASE_URL).execute('tag.p', RuleExecutionTarget.ELEMENTS).length;
+    const ms = performance.now() - startedAt;
+    assertions += 2;
+    if (count !== 40000) throw new Error(`大量 <p>（${name}）个数不对：${count}`);
+    if (ms > 1500) throw new Error(`大量 <p>（${name}）切元素太慢：${ms.toFixed(0)} ms`);
   }
 
   // 同一页面多次整页查询时改查开始标签表（PageTagIndex），结果必须与每次重新扫描相同。
@@ -338,7 +381,9 @@ try {
         const end = once.endOf(entry.index, entry.startTag, entry.tag);
         const sliced = perTag.slice(entry.index, entry.startTag, entry.tag);
         assertions++;
-        if (html.substring(entry.index, end) !== sliced) {
+        const inPlace = html.substring(entry.index, end);
+        // <p> 省略结束标签时 slice 会补上 </p>，endOf 只报原文里的位置。
+        if (inPlace !== sliced && !(entry.tag.toLowerCase() === 'p' && `${inPlace}</p>` === sliced)) {
           throw new Error(`一遍配对的结束位置不对（第 ${round} 轮，位置 ${entry.index} ${entry.startTag}）：` +
             `${end} 对 ${entry.index + sliced.length}`);
         }
