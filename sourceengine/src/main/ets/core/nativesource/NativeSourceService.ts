@@ -93,6 +93,9 @@ class NativeHost implements NativeRunnerHost {
   /** 正在为评论页重建章节上下文：这段请求只受截止时间约束，不计入评论页的请求次数和响应总量。 */
   private rebuildingContext: boolean = false;
   commentContextRebuild(active: boolean): void { this.rebuildingContext = active; }
+  /** 没人点、提前准备评论：不引出验证提示，也不占限流窗口最后几个名额。 */
+  private warming: boolean = false;
+  warmUp(): void { this.warming = true; }
   /**
    * 单个响应的大小上限。评论页宿主设的 1 MiB 只管评论页自己的取数；重建上下文时正文脚本可能要取
    * 整本书的目录之类的大响应，截断后脚本解析不出来，评论数据就没了。
@@ -217,7 +220,8 @@ class NativeHost implements NativeRunnerHost {
     const analyzeUrl = new AnalyzeUrl(this.source, this.http).setCancelCheck(this.cancelled).setStaticSourceHeader(false)
       .setRequestTimeout(request.timeoutMs || 0)
       .setRetryPolicy(typeof request.retry === 'object' ? request.retry : null)
-      .setStageRate(request.stageRate || null);
+      .setStageRate(request.stageRate || null)
+      .setYields(this.warming || request.yields === true);
     if (request.binary) return await this.fetchBinary(analyzeUrl, url, request);
     const response = request.webView && (request.webWaitFor || request.webJs) ?
       await this.fetchWaitingFor(analyzeUrl, url, request) :
@@ -237,7 +241,7 @@ class NativeHost implements NativeRunnerHost {
       }
     }
     // 主请求拿到的是人机验证或登录拦截页时，沿用应用现有的「去验证」流程，而不是当成没有结果。
-    if (request.primary && !(response.errorCode && response.statusCode === 0) && VerificationSupport.shouldRequestBrowserVerification(this.source, response.body || '',
+    if (request.primary && !this.warming && !(response.errorCode && response.statusCode === 0) && VerificationSupport.shouldRequestBrowserVerification(this.source, response.body || '',
       response.statusCode, '')) {
       // 状态码 0（超时、连不上）在配置了登录入口的书源上也会落到这里，记下真实原因便于区分。
       console.warn(`[NativeSource] 主请求判定为需要验证 source=${this.source.bookSourceName} ` +
@@ -1158,6 +1162,27 @@ export class NativeSourceService {
     } finally {
       finished = true;
       if (timer >= 0) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 正显示着的章节提前备好评论页要用的上下文，点开时就只剩取评论这一个请求。上下文还在时不发请求；
+   * 准备不成不提示，点开时会照常重建。返回备好了没有。
+   */
+  static async prepareCommentPage(source: BookSource, http: HttpClient, book: Book, chapter: BookChapter,
+    action: string, cancelled: () => boolean): Promise<boolean> {
+    const deadline = Date.now() + 15000;
+    const stopped = (): boolean => cancelled() || Date.now() >= deadline;
+    const host = new NativeHost(source, http, stopped, 1024 * 1024, null, (): boolean => false);
+    host.limitCommentPage(deadline);
+    host.warmUp();
+    try {
+      return await new NativeSourceRunner(NativeSourceService.definitionOf(source), host, NativeSourceService.runtimeVars(source))
+        .setCancelCheck(stopped).setCredential(NativeSourceService.credential(source))
+        .prepareCommentPage(NativeSourceService.bookInput(source, book),
+          { url: chapter.url, title: chapter.title, index: chapter.index, type: BookChapter.typeOf(chapter) }, action);
+    } catch (_) {
+      return false;
     }
   }
 

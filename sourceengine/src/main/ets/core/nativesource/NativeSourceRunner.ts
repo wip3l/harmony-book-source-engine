@@ -47,6 +47,8 @@ export interface NativeRequest {
   webJs?: string;
   /** 所在阶段写了自己的 rate：按这个阶段单独排队，不占顶层 rate 的名额。没写时不带，沿用顶层。 */
   stageRate?: BookSourceStageRate;
+  /** 可有可无的附加请求（热评）：不占限流窗口最后几个名额，留给用户点开的内容。 */
+  yields?: boolean;
   /** 脚本请求写了 responseType: 'bytes'：取原始字节，结果放在 NativeResponse.bodyBase64。 */
   binary?: boolean;
 }
@@ -440,10 +442,19 @@ class UiPacer {
   }
 }
 
+const COMMENT_ACTION: RegExp = /^legado-native-page:([a-f0-9]{64})\/(-1|\d{1,7})\/([a-f0-9]{64})$/;
+/** 评论上下文建好后这么久之内直接用；再往后仍先用着，页面报错才重建。 */
+const CONTEXT_FRESH_MS: number = 5 * 60 * 1000;
+const CONTEXT_KEEP_MS: number = 60 * 60 * 1000;
+const MAX_CONTEXTS: number = 8;
+
 export class NativeSourceRunner {
   private static inlineContexts: Map<string, InlineContext> = new Map<string, InlineContext>();
+  /** 正在重建的上下文：提前准备还没做完就点开时共用这一次。 */
+  private static rebuildingContexts: Map<string, Promise<InlineContext | null>> =
+    new Map<string, Promise<InlineContext | null>>();
   /**
-   * 点评论时上下文已经不在内存里（应用重开、超过 5 分钟、被别的章节挤掉），要重跑一次正文把它建回来。
+   * 点评论时上下文已经不在内存里（应用重开、放得太久、被别的章节挤掉），要重跑一次正文把它建回来。
    * 这次重跑只为拿上下文：不取热评和本章说（省请求，也不必等），建好的上下文直接留在本运行器上，
    * 不依赖共享表——预读别的章节会把表里最旧的一条挤掉。失败原因也记下来，交给点击方显示。
    */
@@ -1545,7 +1556,7 @@ export class NativeSourceRunner {
     const top = Number.isInteger(spec.top) ? Math.max(1, Math.min(12, spec.top as number)) : 6;
     const work = candidates.slice(0, top).map(async (para: InlineParagraph): Promise<void> => {
       const paraScope = scope.child().set('para', { index: para.index, count: para.count, text: para.text });
-      const response = await this.fetchValue(spec.request, paraScope);
+      const response = await this.fetchValue(spec.request, paraScope, true);
       if (response === null || this.cancelled()) return;
       paraScope.set('res', response);
       // text 也可以直接给 { text, likes, emojis }。
@@ -1637,7 +1648,7 @@ export class NativeSourceRunner {
       if (spec.when && !NativeExpr.isTruthy(await this.value(spec.when, scope))) return empty;
       const work = (async (): Promise<NativeChapterHot> => {
         const hotScope = scope.child();
-        const response = await this.fetchValue(spec.request, hotScope);
+        const response = await this.fetchValue(spec.request, hotScope, true);
         if (response === null || this.cancelled()) return empty;
         hotScope.set('res', response);
         const raw = await this.value(spec.text, hotScope);
@@ -1767,10 +1778,10 @@ export class NativeSourceRunner {
       if (NativeCommentPage.bytes(JSON.stringify(context)) > 2 * 1024 * 1024) throw new Error('内联评论上下文超过 2 MiB');
       if (spec.chapterPage) result.chapterCommentUrl = `${NativeCommentPage.SCHEME}${contextKey}/-1/${context.chapterHash}`;
       NativeSourceRunner.inlineContexts.forEach((value: InlineContext, id: string): void => {
-        if (Date.now() - value.savedAt >= 5 * 60 * 1000) NativeSourceRunner.inlineContexts.delete(id);
+        if (Date.now() - value.savedAt >= CONTEXT_KEEP_MS) NativeSourceRunner.inlineContexts.delete(id);
       });
       NativeSourceRunner.inlineContexts.delete(contextKey);
-      if (NativeSourceRunner.inlineContexts.size >= 4) {
+      if (NativeSourceRunner.inlineContexts.size >= MAX_CONTEXTS) {
         const oldest = NativeSourceRunner.inlineContexts.keys().next();
         if (!oldest.done) NativeSourceRunner.inlineContexts.delete(oldest.value);
       }
@@ -1823,26 +1834,94 @@ export class NativeSourceRunner {
 
   /** Cache contains only bounded chapter context. HTML and page.fetch are always evaluated on a click. */
   async commentPage(book: NativeBookInput, chapter: NativeChapterInput, action: string): Promise<NativeCommentPage> {
-    const match = /^legado-native-page:([a-f0-9]{64})\/(-1|\d{1,7})\/([a-f0-9]{64})$/.exec(action || '');
-    if (!match || match[1] !== this.inlineKey(book, chapter)) throw new Error('评论入口已失效，请刷新本章');
-    const key = match[1];
-    const line = Number(match[2]);
-    let context = NativeSourceRunner.inlineContexts.get(key);
-    if (!context || Date.now() - context.savedAt >= 5 * 60 * 1000) {
-      NativeSourceRunner.inlineContexts.delete(key);
-      this.contextRebuild = true;
-      this.rebuiltContext = null;
-      this.rebuildFailure = '';
-      if (this.host.commentContextRebuild) this.host.commentContextRebuild(true);
-      try {
-        await this.content(book, chapter);
-      } finally {
-        this.contextRebuild = false;
-        if (this.host.commentContextRebuild) this.host.commentContextRebuild(false);
-      }
-      context = this.rebuiltContext || NativeSourceRunner.inlineContexts.get(key);
+    const key = this.commentKey(book, chapter, action);
+    const kept = NativeSourceRunner.keptContext(key);
+    if (!kept) return await this.renderCommentPage(await this.rebuildContext(key, book, chapter), action);
+    // 放了一阵的上下文里，令牌之类的可能已经失效：先照旧用，页面报错时再重建一次。
+    if (Date.now() - kept.savedAt < CONTEXT_FRESH_MS) return await this.renderCommentPage(kept, action);
+    let page: NativeCommentPage | null = null;
+    try {
+      page = await this.renderCommentPage(kept, action);
+      if (!page.error && !NativeSourceRunner.reportsError(page.dataJson)) return page;
+    } catch (_) {
     }
     if (this.cancelled()) throw new Error('已取消');
+    NativeSourceRunner.inlineContexts.delete(key);
+    let rebuilt: InlineContext | null = null;
+    try {
+      rebuilt = await this.rebuildContext(key, book, chapter);
+    } catch (error) {
+      if (!page || this.cancelled()) throw error;
+    }
+    if (!rebuilt && page) return page;
+    return await this.renderCommentPage(rebuilt, action);
+  }
+
+  /** 提前把评论页要用的章节上下文备好；已经有就什么都不做。 */
+  async prepareCommentPage(book: NativeBookInput, chapter: NativeChapterInput, action: string): Promise<boolean> {
+    const key = this.commentKey(book, chapter, action);
+    return !!(NativeSourceRunner.keptContext(key) || await this.rebuildContext(key, book, chapter));
+  }
+
+  private commentKey(book: NativeBookInput, chapter: NativeChapterInput, action: string): string {
+    const match = COMMENT_ACTION.exec(action || '');
+    if (!match || match[1] !== this.inlineKey(book, chapter)) throw new Error('评论入口已失效，请刷新本章');
+    return match[1];
+  }
+
+  private static keptContext(key: string): InlineContext | null {
+    const context = NativeSourceRunner.inlineContexts.get(key);
+    if (context && Date.now() - context.savedAt < CONTEXT_KEEP_MS) return context;
+    NativeSourceRunner.inlineContexts.delete(key);
+    return null;
+  }
+
+  /** 接口用正常响应返回的错误：内联页面约定写在 data.error 里。 */
+  private static reportsError(dataJson: string): boolean {
+    try {
+      const data = JSON.parse(dataJson) as Record<string, NativeValue>;
+      return !!data && !!data['error'];
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** 重跑一次正文把上下文建回来。同一章正在重建时等它的结果，它没建成再自己来。 */
+  private async rebuildContext(key: string, book: NativeBookInput, chapter: NativeChapterInput): Promise<InlineContext | null> {
+    const running = NativeSourceRunner.rebuildingContexts.get(key);
+    if (running) {
+      const shared = await running;
+      if (shared) return shared;
+      if (this.cancelled()) throw new Error('已取消');
+    }
+    const work = this.runContextRebuild(book, chapter, key);
+    const settled = work.catch((): InlineContext | null => null);
+    NativeSourceRunner.rebuildingContexts.set(key, settled);
+    try {
+      return await work;
+    } finally {
+      if (NativeSourceRunner.rebuildingContexts.get(key) === settled) NativeSourceRunner.rebuildingContexts.delete(key);
+    }
+  }
+
+  private async runContextRebuild(book: NativeBookInput, chapter: NativeChapterInput, key: string): Promise<InlineContext | null> {
+    this.contextRebuild = true;
+    this.rebuiltContext = null;
+    this.rebuildFailure = '';
+    if (this.host.commentContextRebuild) this.host.commentContextRebuild(true);
+    try {
+      await this.content(book, chapter);
+    } finally {
+      this.contextRebuild = false;
+      if (this.host.commentContextRebuild) this.host.commentContextRebuild(false);
+    }
+    return this.rebuiltContext || NativeSourceRunner.inlineContexts.get(key) || null;
+  }
+
+  private async renderCommentPage(context: InlineContext | null, action: string): Promise<NativeCommentPage> {
+    if (this.cancelled()) throw new Error('已取消');
+    const match = COMMENT_ACTION.exec(action)!;
+    const line = Number(match[2]);
     const comments = this.definition.content?.comments;
     const spec = line < 0 ? comments?.chapterPage : comments?.page;
     // 重建时评论数据没取到：把真实原因交出去，重试就能好的情况不必让读者去刷新本章。
@@ -1897,8 +1976,9 @@ export class NativeSourceRunner {
   }
 
   /** 发一个附加请求：响应是 JSON 时返回解析后的对象，否则返回文本；失败返回 null。 */
-  private async fetchValue(spec: NativeRequestSpec, scope: NativeScope): Promise<NativeValue> {
+  private async fetchValue(spec: NativeRequestSpec, scope: NativeScope, yields: boolean = false): Promise<NativeValue> {
     const request = (await this.buildRequest(spec, scope, ''));
+    if (yields) request.yields = true;
     if (!request.url) return null;
     try {
       const response = await this.host.fetch(request);

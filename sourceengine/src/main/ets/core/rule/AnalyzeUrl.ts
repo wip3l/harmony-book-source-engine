@@ -46,6 +46,7 @@ export class AnalyzeUrl {
   private cancelCheck?: () => boolean;
   private rateLimitMaxWaitMs: number = 0;
   private stageRate: BookSourceStageRate | null = null;
+  private yields: boolean = false;
   private staticSourceHeader: boolean = true;
   private sourceAuthoredUrl: boolean = false;
 
@@ -70,6 +71,12 @@ export class AnalyzeUrl {
   /** A native source stage's own `rate`: these requests queue in that stage's window, not the source-level one. */
   setStageRate(stageRate: BookSourceStageRate | null): AnalyzeUrl {
     this.stageRate = stageRate;
+    return this;
+  }
+
+  /** An optional extra that leaves the last slots of the source's window to what the user asks for. */
+  setYields(yields: boolean): AnalyzeUrl {
+    this.yields = yields;
     return this;
   }
 
@@ -752,7 +759,7 @@ export class AnalyzeUrl {
       const remaining = req.deadlineAt ? Math.max(1, req.deadlineAt - Date.now()) : 0;
       const maxWait = remaining > 0 ? (this.rateLimitMaxWaitMs > 0 ? Math.min(remaining, this.rateLimitMaxWaitMs) : remaining) :
         this.rateLimitMaxWaitMs;
-      return await BookSourceRateLimiter.acquire(this.source, req.cancelCheck, maxWait, this.stageRate);
+      return await BookSourceRateLimiter.acquire(this.source, req.cancelCheck, maxWait, this.stageRate, this.yields);
     } finally {
       if (timingId > 0) {
         SourceEngineHost.end(timingId, 'source-rate-wait', startedAt, `priority=${SourceEngineHost.priority(this.source)}` +

@@ -63,6 +63,10 @@ try {
   const realNow=Date.now;
   try {
     Date.now=()=>realNow()+300001;
+    const beforeStale=host.requests.length;
+    await runner().commentPage(book,chapter,action);
+    assert.equal(host.requests.length-beforeStale,1,'a context older than five minutes still answers with one request');
+    Date.now=()=>realNow()+3600001;
     const beforeExpiry=host.requests.length;
     await runner().commentPage(book,chapter,action);
     assert.equal(host.requests.length-beforeExpiry,3,'expired context is reconstructed');
@@ -340,6 +344,71 @@ try {
   } finally {
     sharedContexts.get = realGet;
   }
+  // 放了一阵的上下文：令牌过期（请求失败，或接口用正常响应报错写在 data.error 里）时重建一次再取。
+  {
+    const def = structuredClone(definition);
+    def.content.comments.page.fetch.reviews.url = '/comments/{{para.index}}?t={{stats.token}}';
+    def.content.comments.page.data = { error: "= default(reviews.msg, '')", list: '= default(reviews.items, [])' };
+    let token = 'a', soft = false, dead = false;
+    const staleHost = createTestHost(JsonPathEvaluator, async (req) => {
+      if (dead) return null;
+      if (req.url.includes('/stats')) return { counts: { 0: 2, 1: 3 }, token };
+      if (req.url.includes('/comments/')) {
+        if (req.url.endsWith(`t=${token}`)) return { items: ['ok'] };
+        return soft ? { msg: '令牌失效' } : null;
+      }
+      return { text: '第一段\n第二段' };
+    });
+    const paths = from => staleHost.requests.slice(from).map(req => req.url.replace('https://example.com', ''));
+    const make = () => new Runner(def, staleHost, {});
+    const entry = (await make().content(book, chapter)).paragraphComments[1].url;
+    const now = Date.now;
+    let shift = 0;
+    Date.now = () => now() + shift;
+    try {
+      for (soft of [false, true]) {
+        token += 'b';
+        shift += 300001;
+        const from = staleHost.requests.length;
+        const page = await make().commentPage(book, chapter, entry);
+        assert.deepEqual(JSON.parse(page.dataJson), { error: '', list: ['ok'] }, 'a stale token is renewed by one rebuild');
+        assert.deepEqual(paths(from).map(path => path.split('?')[0]), ['/comments/1', '/chapter/1', '/stats', '/comments/1']);
+      }
+      // 刚建好的上下文报错就是真的错，不重跑正文。
+      token += 'b';
+      const fresh = staleHost.requests.length;
+      assert.equal(JSON.parse((await make().commentPage(book, chapter, entry)).dataJson).error, '令牌失效');
+      assert.equal(staleHost.requests.length - fresh, 1);
+      // 重建也不成：第一次拿到的结果（带备用网页）照旧交出去。
+      shift += 300001; dead = true;
+      const offline = await make().commentPage(book, chapter, entry);
+      assert.equal(offline.fallbackUrl, 'https://example.com/remote/1'); assert(offline.error);
+    } finally { Date.now = now; Runner.clearCommentContexts(def.url); }
+  }
+  // 提前准备：建好后点开只发取评论这一个请求；已经有上下文时什么都不发；准备途中点开共用同一次重建。
+  {
+    const from = coldHost.requests.length;
+    assert.equal(await new Runner(coldDef, coldHost, {}).prepareCommentPage(book, chapter, coldAction), true);
+    assert.equal(await new Runner(coldDef, coldHost, {}).prepareCommentPage(book, chapter, coldAction), true);
+    assert.equal(coldHost.requests.length - from, 2, 'preparing twice fetches the body and the counts once');
+    await new Runner(coldDef, coldHost, {}).commentPage(book, chapter, coldAction);
+    assert.equal(coldHost.requests.length - from, 3);
+    Runner.clearCommentContexts(definition.url);
+    const shared = coldHost.requests.length;
+    const [ready, page] = await Promise.all([new Runner(coldDef, coldHost, {}).prepareCommentPage(book, chapter, coldAction),
+      new Runner(coldDef, coldHost, {}).commentPage(book, chapter, coldAction)]);
+    assert.equal(ready, true); assert.equal(page.html, '<p>第二段</p>');
+    assert.equal(coldHost.requests.length - shared, 3, 'a tap during preparation joins the running rebuild');
+    // 准备被取消（翻到别的章）时，点开的自己重建。
+    Runner.clearCommentContexts(definition.url);
+    const [dropped, own] = await Promise.all([
+      new Runner(coldDef, coldHost, {}).setCancelCheck(() => true).prepareCommentPage(book, chapter, coldAction).catch(() => false),
+      new Runner(coldDef, coldHost, {}).commentPage(book, chapter, coldAction)]);
+    assert.equal(dropped, false); assert.equal(own.html, '<p>第二段</p>');
+    await assert.rejects(new Runner(coldDef, coldHost, {}).prepareCommentPage(book, { ...chapter, url: '/chapter/9' }, coldAction), /失效/);
+  }
+  // 热评是附加请求，给点开的评论让出限流名额；正文、评论数和点开后的取数不让。
+  assert(coldHost.requests.every(req => (req.yields === true) === /\/c?hot/.test(req.url)), 'only hot comments yield');
   Runner.clearCommentContexts(definition.url);
   failStats = true;
   await assert.rejects(new Runner(coldDef, coldHost, {}).commentPage(book, chapter, coldAction),

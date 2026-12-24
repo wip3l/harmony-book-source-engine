@@ -35,9 +35,12 @@ export class BookSourceRateLimiter {
    * @param maxWaitMs total waiting allowed; 0 (the default) waits as long as the window requires, which is what
    *   reading and caching want. Searching passes a cap: a source may declare windows of up to an hour.
    * @param stageRate a native stage's own `rate`, replacing the source-level one with a window of its own
+   * @param yields an optional extra (hot comments, warming up): it never takes the last slots of the window, so
+   *   something the user taps meanwhile does not wait for the whole window to pass
    */
   static async acquire(source: BookSource | null, isCancelled?: () => boolean,
-    maxWaitMs: number = 0, stageRate: BookSourceStageRate | null = null): Promise<RateLimitAcquireResult> {
+    maxWaitMs: number = 0, stageRate: BookSourceStageRate | null = null,
+    yields: boolean = false): Promise<RateLimitAcquireResult> {
     if (SourceEngineHost.isCancelled(source) || (isCancelled && isCancelled())) {
       return RateLimitAcquireResult.Cancelled;
     }
@@ -49,6 +52,7 @@ export class BookSourceRateLimiter {
     const sourceKey = source.bookSourceUrl || source.bookSourceName;
     if (!sourceKey) return RateLimitAcquireResult.Acquired;
     const key = stageRate ? `${sourceKey}#rate:${stageRate.stage}` : sourceKey;
+    const limit = yields ? config.limit - this.reserved(config.limit) : config.limit;
     const deadline = maxWaitMs > 0 ? Date.now() + maxWaitMs : 0;
     let state = this.states.get(key);
     if (!state) {
@@ -64,7 +68,7 @@ export class BookSourceRateLimiter {
         if (waiter.isCancelled()) return RateLimitAcquireResult.Cancelled;
         const now = Date.now();
         state.timestamps = state.timestamps.filter(timestamp => now - timestamp < config.windowMs);
-        if (state.timestamps.length < config.limit) {
+        if (state.timestamps.length < limit) {
           if (!SourceEngineHost.first(key, waiter)) {
             if (deadline > 0 && now >= deadline) return RateLimitAcquireResult.RateLimited;
             const slice = BookSourceRateLimiter.WAIT_SLICE_MS;
@@ -84,6 +88,11 @@ export class BookSourceRateLimiter {
     } finally {
       SourceEngineHost.remove(key, waiter);
     }
+  }
+
+  /** Slots a yielding request leaves free. Narrow windows keep none: there would be nothing left to run on. */
+  static reserved(limit: number): number {
+    return limit >= 8 ? 2 : (limit >= 4 ? 1 : 0);
   }
 
   /**

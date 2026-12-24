@@ -155,6 +155,18 @@ try {
   equal(await BookSourceRateLimiter.acquire(freeTop, undefined, 80, tocRate), 0, '顶层不限流时阶段 rate 照样生效（第一个）');
   equal(await BookSourceRateLimiter.acquire(freeTop, undefined, 80, tocRate), 2, '顶层不限流时阶段 rate 照样生效（排队）');
 
+  // 附加请求（热评、提前准备）不占窗口最后几个名额：它们排满后，用户点开的请求仍然立即放行，总数不超过书源的限制。
+  equal([1, 3, 4, 7, 8, 20].map((limit) => BookSourceRateLimiter.reserved(limit)), [0, 0, 1, 1, 2, 2], '留出的名额');
+  const yielding = { concurrentRate: '8/60000', bookSourceUrl: 'https://yielding.example', bookSourceName: '' };
+  const extras = await Promise.all(Array.from({ length: 9 }, () =>
+    BookSourceRateLimiter.acquire(yielding, undefined, 80, null, true)));
+  equal(extras.filter((result) => result === 0).length, 6, '附加请求最多用到留出名额之前');
+  equal(await BookSourceRateLimiter.acquire(yielding, undefined, 80), 0, '点开的请求不用等窗口过去');
+  equal(await BookSourceRateLimiter.acquire(yielding, undefined, 80), 0, '留出的第二个名额');
+  equal(await BookSourceRateLimiter.acquire(yielding, undefined, 80), 2, '书源的限制照样算数');
+  const narrow = { concurrentRate: '1/60000', bookSourceUrl: 'https://narrow.example', bookSourceName: '' };
+  equal(await BookSourceRateLimiter.acquire(narrow, undefined, 80, null, true), 0, '窗口很窄时附加请求也能发');
+
   // 宿主调度器：额度空出来时只放行优先级最高的等待者，窗口仍由限流器控制。
   const queue = [];
   hostStub.scheduler = {
