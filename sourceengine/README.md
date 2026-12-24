@@ -81,6 +81,8 @@
 
 ArkWeb 使用初始 `about:blank` 时，先等待该页面结束再调用 `loadData`，避免初始声明式导航取消并覆盖生成文档。参考宿主将完整文档按 UTF-8 转成 Base64 后以 `loadData(encoded, 'text/html', 'base64')` 加载。URL 拦截与资源拦截应使用同一策略，只放行与当前编码文档完全一致的主框架数据导航，保留既有空白页、srcdoc 和内联图片支持；不放行任意 HTML 数据地址、子框架数据页面、远程或文件请求。失败、销毁或重载时清除旧文档授权，并用生成序号阻止旧超时回调影响新页面。
 
+评论上下文只在内存里，应用重开或放久之后，第一次点开评论要先重跑一次正文。宿主可以在章节显示稳定后调用 `NativeSourceService.prepareCommentPage(source, http, book, chapter, action, cancelled)` 提前备好，参数与 `getCommentPage` 相同：上下文还在就直接返回 `true`，不在才重跑正文；不弹验证提示，15 秒内没建好就放弃并返回 `false`。准备途中用户点开评论，两边共用同一次重建。它会发正文请求、占用书源的限流窗口（窗口里给点开评论留的名额见[公共文档](../docs/book-source-development.md#内联评论页点击后取数和生成-html)），所以只对读者停下来看的章节调用，滑过的章节、应用在后台或读者关了预读时不要调用。
+
 修改接入后运行 `scripts/native-comment-page-check.mjs`；应用侧还需验证生成、显示、取消与重试。Node 替身检查不能证明实际 Web 页面已显示。
 
 ## 宿主兼容性回归
