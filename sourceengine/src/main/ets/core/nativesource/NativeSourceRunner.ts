@@ -985,21 +985,18 @@ export class NativeSourceRunner {
     limit: number, pacer: UiPacer): Promise<boolean> {
     // 纯选择器的字段整页一次取完（table 里有的直接读）；表达式、模板这些字段仍在每个条目上按原路径求值。
     const found = this.fieldTable(stage, loaded, TOC_TABLE_FIELDS);
-    // 字段全在表里时不用再取条目；有字段留在原路径，或者在做影子对比，就还得取。
-    const needItems = !found || found.partial || found.shadow;
-    const items: NativeValue[] = needItems ?
-      await this.listItems(stage.list || '', loaded.scope, loaded.baseUrl, 'toc.list') : [];
-    // 两边条目数对不上（不规范的页面两种解析结果不同）时不混用，整页按原路径。
-    const usable = found && (!needItems ||
-      Math.min(found.rows, MAX_LIST_ITEMS) === Math.min(items.length, MAX_LIST_ITEMS)) ? found : null;
+    // 字段全在表里时也照原路径取一遍条目，用来核对条目数：不规范的页面两种解析给出的章数可能不同，章数一变，
+    // 已读到的位置就会错位。慢的是逐条目取字段，只取条目花不了多少时间。
+    const items: NativeValue[] = await this.listItems(stage.list || '', loaded.scope, loaded.baseUrl, 'toc.list');
+    // 对不上时整页按原路径。
+    const usable = found && Math.min(found.rows, MAX_LIST_ITEMS) === items.length ? found : null;
     if (found && !usable) found.report(this.definition.url, 'toc', items.length);
     // 影子对比时结果全用原路径的（table 为空），取表的值只交给 compare。
     const table = usable && !usable.shadow ? usable : null;
     const shadow = usable && usable.shadow ? usable : null;
-    const count = table ? Math.min(table.rows, MAX_LIST_ITEMS) : items.length;
     const whole = table !== null && !table.partial;
     try {
-      return await this.appendTocRows(stage, loaded, chapters, limit, pacer, items, table, shadow, count, whole);
+      return await this.appendTocRows(stage, loaded, chapters, limit, pacer, items, table, shadow, whole);
     } finally {
       if (shadow) shadow.report(this.definition.url, 'toc', items.length);
     }
@@ -1007,9 +1004,9 @@ export class NativeSourceRunner {
 
   private async appendTocRows(stage: NativeTocSpec, loaded: StagePage, chapters: NativeChapterRecord[], limit: number,
     pacer: UiPacer, items: NativeValue[], table: NativeFieldTable | null, shadow: NativeFieldTable | null,
-    count: number, whole: boolean): Promise<boolean> {
+    whole: boolean): Promise<boolean> {
     const fields = stage.fields || {};
-    for (let row = 0; row < count; row++) {
+    for (let row = 0; row < items.length; row++) {
       // 整页都在表里时每条只是读几个字符串，隔一段再看要不要让出。
       if ((!whole || (row & 255) === 255) && pacer.due()) {
         await pacer.yield();

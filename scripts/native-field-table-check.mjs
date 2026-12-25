@@ -129,6 +129,10 @@ try {
   // 取表给出的条目数与原路径不同（不规范页面两种解析结果不同）：搜索整页回到原路径。
   const short = await run(true, definition(), (cells, width) => cells.slice(0, cells.length - width));
   equal(short.search, plain.search, '搜索：条目数对不上时回到原路径');
+  // 目录字段全在表里时也要核对：章数变了阅读位置会错位，少一章、多一章都整页回到原路径。
+  equal(short.toc, plain.toc, '目录：取表少一条时回到原路径');
+  const long = await run(true, definition(), (cells, width) => cells.concat(cells.slice(cells.length - width)));
+  equal(long.toc, plain.toc, '目录：取表多一条时回到原路径');
 
   // 调试时（宿主提供 trace）不取表，执行明细照常逐条记录。
   {
